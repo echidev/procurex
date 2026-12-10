@@ -18,7 +18,7 @@ def build_parser() -> argparse.ArgumentParser:
     sam.add_argument("--mode", choices=["initial", "incremental"], default=None)
     sam.add_argument("--window-start", default=None)
     sam.add_argument("--window-end", default=None)
-    sam.add_argument("--watermark", default=None)
+    sam.add_argument("--watermark", default=None, help="Incremental watermark (ISO date). Optional when --resume and checkpoint has watermark.")
     sam.add_argument("--ncode", default=None)
     sam.add_argument("--page-size", type=int, default=None)
     sam.add_argument("--max-pages", type=int, default=None)

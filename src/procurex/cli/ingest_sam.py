@@ -32,12 +32,24 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     mode = args.mode or cfg.get_ingest_mode()
     window_start = args.window_start or cfg.get_ingest_window_start()
     window_end = args.window_end or cfg.get_ingest_window_end()
+    watermark = args.watermark
     ncode = args.ncode or cfg.get_sam_naics()
     filters = dict(cfg.get_ingest_filters())
     if ncode:
         filters["ncode"] = ncode
     page_size = args.page_size or cfg.get_sam_page_size()
     max_pages = args.max_pages or cfg.get_sam_max_pages()
+
+    # For incremental resume, allow watermark to be omitted and resolved from checkpoint.
+    if mode == "incremental" and not watermark and args.resume:
+        try:
+            from procurex.storage import checkpoints as checkpoint_store
+
+            cp = checkpoint_store.load_checkpoint("sam_gov", "opportunities")
+            if isinstance(cp, dict):
+                watermark = cp.get("watermark") or cp.get("window_end") or cp.get("effective_window_end")
+        except Exception:
+            watermark = watermark
 
     if args.dry_run:
         # Validate config-derived values without making network/S3 calls.
@@ -46,8 +58,40 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
         if mode == "initial":
             if not window_start or not window_end:
                 raise ValueError("window_start and window_end are required for initial mode")
-        if mode == "incremental" and not args.watermark:
+        if mode == "incremental" and not watermark and not args.resume:
             raise ValueError("watermark is required for incremental mode")
+
+        effective_window_start = window_start
+        effective_window_end = window_end
+        overlap_days = cfg.get_sam_incremental_overlap_days() if mode == "incremental" else None
+        if mode == "incremental" and watermark:
+            from datetime import timedelta
+
+            from procurex.core._util import parse_iso_date, utc_today
+
+            wm = parse_iso_date(str(watermark))
+            start = wm - timedelta(days=overlap_days or 0)
+            end = utc_today()
+            if (end - start).days > cfg.get_sam_max_window_days():
+                start = end - timedelta(days=cfg.get_sam_max_window_days())
+            effective_window_start = start.isoformat()
+            effective_window_end = end.isoformat()
+
+        # Build canonical request + fingerprint (same as pipeline).
+        from procurex.pipelines.ingest import _build_canonical_request, _idempotency_key
+
+        dummy = SamConnector(api_key="dry-run-placeholder")
+        canonical_request = _build_canonical_request(
+            connector=dummy,
+            mode=mode,
+            window_start=effective_window_start,
+            window_end=effective_window_end,
+            watermark=watermark,
+            filters=filters,
+            page_size=page_size,
+            max_pages=max_pages,
+        )
+        fingerprint = _idempotency_key(canonical_request)
         return {
             "status": "dry_run",
             "source": "sam_gov",
@@ -55,8 +99,13 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "mode": mode,
             "window_start": window_start,
             "window_end": window_end,
-            "watermark": args.watermark,
+            "watermark": watermark,
+            "effective_window_start": effective_window_start,
+            "effective_window_end": effective_window_end,
+            "overlap_days": overlap_days,
             "filters": filters,
+            "canonical_request": canonical_request,
+            "fingerprint": fingerprint,
             "page_size": page_size,
             "max_pages": max_pages,
             "base_url": cfg.get_sam_base_url(),
@@ -73,7 +122,7 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
         mode=mode,
         window_start=window_start,
         window_end=window_end,
-        watermark=args.watermark,
+        watermark=watermark,
         filters=filters,
         page_size=page_size,
         max_pages=max_pages,
