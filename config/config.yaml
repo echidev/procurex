@@ -1,0 +1,50 @@
+# PROCUREX_CONFIG_STATUS: WIRED (runtime consumers: config_loader, api/sam, api/usaspending, s3_helper)
+# PROCUREX runtime configuration.
+# Derived from docs/TDD.md §5, docs/ARCHITECTURE.md §4, and docs/PRD.md §6.
+# Secrets (API keys, AWS credentials) are supplied via environment variables,
+# never stored in this file.
+
+s3:
+  bucket: procurex-mwm-dev
+  region: us-east-1
+  prefixes:
+    raw: raw/
+    checkpoints: checkpoints/
+    manifests: manifests/
+    quarantine: quarantine/
+  encryption: SSE-S3
+  block_public_access: true
+  versioning: false
+
+aws:
+  default_region: us-east-1
+  profile: default
+
+sam:
+  api_key_env: SAM_API_KEY
+  page_size: 100
+  max_pages: 10
+  max_requests_per_run: 10
+  max_window_days: 365
+  incremental_overlap_days: 1
+  naics: "541512"
+  user_agent: "PROCUREX/0.1.0 (portfolio project; contact via repo owner)"
+  base_url: https://api.sam.gov/opportunities/v2/search
+
+usaspending:
+  entities:
+    - transactions
+    - awards
+  page_size: 100
+  max_pages: 100
+  incremental_overlap_days: 7
+  date_type: last_modified_date
+  transaction_url: https://api.usaspending.gov/api/v2/search/spending_by_transaction/
+  award_url: https://api.usaspending.gov/api/v2/search/spending_by_award/
+
+ingest:
+  mode: initial
+  window_start: "2025-10-01"
+  window_end: "2025-12-31"
+  filters:
+    ncode: "541512"

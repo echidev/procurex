@@ -7,10 +7,19 @@ authors = [
     { name = "Muhammad Wildan Maulana", email = "imwildanm@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "boto3>=1.34,<2.0",
+    "pyyaml>=6.0.4",
+    "requests>=2.31,<3.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<9",
+]
 
 [project.scripts]
-procurex = "procurex:main"
+procurex = "procurex.cli.main:main"
 
 [build-system]
 requires = ["uv_build>=0.12.10,<0.13.0"]
