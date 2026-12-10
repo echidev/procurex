@@ -20,11 +20,11 @@ from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
 
-from procurex.storage import s3 as s3_helper
-from procurex.core._util import decode_json_object, utc_today
+from procurex.config.loader import get_config
 from procurex.connectors.base import BaseConnector, ConnectorError, RawPage
 from procurex.connectors.http import request_with_retry
-from procurex.config.loader import get_config
+from procurex.core._util import decode_json_object, utc_today
+from procurex.storage import s3 as s3_helper
 
 logger = logging.getLogger(__name__)
 

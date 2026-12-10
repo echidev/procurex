@@ -77,7 +77,12 @@ class AppConfig:
         section = self._config.get("sam", {})
         if not isinstance(section, dict):
             raise ConfigError("config.yaml: sam section must be a mapping")
-        return dict(section)
+        return _merged_section(section, {
+            "request_delay_seconds": "SAM_REQUEST_DELAY_SECONDS",
+            "max_requests_per_run": "SAM_MAX_REQUESTS_PER_RUN",
+            "daily_request_budget": "SAM_DAILY_REQUEST_BUDGET",
+            "max_retry_wait_seconds": "SAM_MAX_RETRY_WAIT_SECONDS",
+        })
 
     @property
     def usaspending(self) -> dict[str, Any]:
@@ -150,6 +155,24 @@ class AppConfig:
 
     def get_sam_user_agent(self) -> str:
         return str(self.sam.get("user_agent", "PROCUREX/0.1.0"))
+
+    def get_sam_request_delay_seconds(self) -> float:
+        value = float(self.sam.get("request_delay_seconds", 1.0))
+        if value < 0:
+            raise ConfigError("config.yaml: sam.request_delay_seconds must be >= 0")
+        return value
+
+    def get_sam_max_retry_wait_seconds(self) -> float:
+        value = float(self.sam.get("max_retry_wait_seconds", 60.0))
+        if value <= 0:
+            raise ConfigError("config.yaml: sam.max_retry_wait_seconds must be > 0")
+        return value
+
+    def get_sam_daily_request_budget(self) -> int:
+        value = int(self.sam.get("daily_request_budget", 10))
+        if value <= 0:
+            raise ConfigError("config.yaml: sam.daily_request_budget must be > 0")
+        return value
 
     def get_usaspending_page_size(self) -> int:
         return int(self.usaspending.get("page_size", 100))

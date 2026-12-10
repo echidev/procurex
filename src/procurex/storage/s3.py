@@ -5,7 +5,8 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
-from procurex.core.hashing import canonical_json_bytes, sha256_bytes as hash_sha256_bytes
+from procurex.core.hashing import canonical_json_bytes
+from procurex.core.hashing import sha256_bytes as hash_sha256_bytes
 
 
 class S3ConfigurationError(RuntimeError):

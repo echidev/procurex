@@ -304,6 +304,44 @@ def run_extract(
         object_uris = [str(p["object_uri"]) for p in manifest.get("pages", []) if p.get("object_uri")]
         records_received = int(sum(int(p.get("record_count", 0)) for p in manifest.get("pages", [])))
 
+        stop_reason = str(checkpoint_state.get("stop_reason") or "") if checkpoint_state else ""
+        if stop_reason == "quota_budget_reached":
+            manifest["status"] = "quota_limited"
+            manifest["finished_at"] = _now_iso()
+            manifest["reason"] = stop_reason
+            manifest["checkpoint"] = checkpoint_state
+            manifest["pages_requested"] = len(manifest.get("pages", []))
+            manifest["pages_succeeded"] = len(object_uris)
+            manifest["records_received"] = records_received
+            manifest["objects_written"] = len(object_uris)
+            manifest["object_uris"] = object_uris
+            if write_manifest:
+                manifest_upload = manifest_store.write_manifest(
+                    connector.source_name, connector.entity_name, ingest_date, resolved_run_id, manifest
+                )
+                manifest_uri = str(manifest_upload["uri"])
+                manifest["manifest_uri"] = manifest_uri
+                manifest["manifest_key"] = manifest_upload["key"]
+                manifest["manifest_sha256"] = manifest_upload["sha256"]
+            connector.emit_run_metrics({
+                "run_id": resolved_run_id,
+                "source": connector.source_name,
+                "entity": connector.entity_name,
+                "mode": mode,
+                "status": "quota_limited",
+                "started_at": started_at,
+                "finished_at": manifest["finished_at"],
+                "pages_requested": len(manifest.get("pages", [])),
+                "pages_succeeded": len(object_uris),
+                "records_received": records_received,
+                "objects_written": len(object_uris),
+                "manifest_uri": manifest_uri,
+                "fingerprint": fingerprint,
+                "reason": stop_reason,
+            })
+            _progress(f"[STOP] quota_budget_reached run_id={resolved_run_id}")
+            return manifest
+
         for i, page in enumerate(pages, start=1):
             page_index = int(page.page_index)
             _progress(f"[RUN] page {i}/{len(pages)} offset={page_index}")

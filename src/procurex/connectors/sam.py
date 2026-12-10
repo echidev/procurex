@@ -12,15 +12,18 @@ metrics emission) lives in :mod:`procurex.pipelines.ingest`.
 from __future__ import annotations
 
 import logging
+import time
+import uuid
 from collections.abc import Mapping
 from datetime import date, timedelta
 from typing import Any
 
-from procurex.storage import s3 as s3_helper
-from procurex.core._util import decode_json_object, parse_iso_date, utc_today
+from procurex.config.loader import get_config
 from procurex.connectors.base import BaseConnector, ConnectorError, RawPage
 from procurex.connectors.http import request_with_retry
-from procurex.config.loader import get_config
+from procurex.core._util import decode_json_object, parse_iso_date, utc_today
+from procurex.storage import request_budget
+from procurex.storage import s3 as s3_helper
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +149,7 @@ class SamConnector(BaseConnector):
             ConnectorError: If the HTTP request fails or the JSON payload is
                 malformed / missing ``totalRecords``.
         """
+        config = get_config()
         today = utc_today()
         yesterday = today - timedelta(days=1)
         params = _build_sam_params(
@@ -161,6 +165,7 @@ class SamConnector(BaseConnector):
             params=params,
             headers=self._headers(),
             timeout=TIMEOUT,
+            max_retry_wait_seconds=config.get_sam_max_retry_wait_seconds(),
         )
         payload = decode_json_object(response, "SAM.gov")
         return {"status": "ok", "totalRecords": int(payload.get("totalRecords", 0))}
@@ -184,12 +189,14 @@ class SamConnector(BaseConnector):
         """
         params = dict(request_context["params"])
         params["api_key"] = self._api_key
+        config = get_config()
         response = request_with_retry(
             "GET",
             self._base_url(),
             params=params,
             headers=self._headers(),
             timeout=TIMEOUT,
+            max_retry_wait_seconds=config.get_sam_max_retry_wait_seconds(),
         )
         return decode_json_object(response, "SAM.gov")
 
@@ -308,7 +315,8 @@ class SamConnector(BaseConnector):
         effective_filters = dict(filters or {})
         effective_page_size = page_size if page_size is not None else config.get_sam_page_size()
         effective_max_pages = max_pages if max_pages is not None else config.get_sam_max_pages()
-        max_requests = min(effective_max_pages, config.get_sam_max_requests_per_run())
+        max_requests_cfg = int(getattr(self, "_max_requests_override", None) or config.get_sam_max_requests_per_run())
+        max_requests = min(effective_max_pages, max_requests_cfg)
 
         if effective_page_size <= 0 or effective_page_size > 1000:
             raise ConnectorError("SAM page_size must be between 1 and 1000")
@@ -337,8 +345,34 @@ class SamConnector(BaseConnector):
 
         pages: list[RawPage] = []
         records_seen = 0
+        budget_date = utc_today().isoformat()
+        budget_run_id = str((checkpoint or {}).get("run_id") or uuid.uuid4().hex)
+        budget = int(getattr(self, "_daily_budget_override", None) or config.get_sam_daily_request_budget())
+        request_delay = float(getattr(self, "_request_delay_override", None) if getattr(self, "_request_delay_override", None) is not None else config.get_sam_request_delay_seconds())
+        max_retry_wait = float(getattr(self, "_max_retry_wait_override", None) or config.get_sam_max_retry_wait_seconds())
+        attempts_used = 0
+        stop_reason: str | None = None
+
+        def _before_attempt(attempt: int, total: int) -> None:
+            nonlocal attempts_used, stop_reason
+            if request_delay > 0:
+                time.sleep(request_delay)
+            try:
+                request_budget.reserve_attempt(
+                    source=SOURCE_NAME,
+                    entity=ENTITY_NAME,
+                    date_utc=budget_date,
+                    budget=budget,
+                    run_id=budget_run_id,
+                )
+                attempts_used += 1
+            except RuntimeError:
+                stop_reason = "quota_budget_reached"
+                raise
 
         for _ in range(max_requests):
+            if stop_reason:
+                break
             params = _build_sam_params(
                 posted_from=ws,
                 posted_to=we,
@@ -349,13 +383,18 @@ class SamConnector(BaseConnector):
             request_context = {"params": dict(params)}  # no api_key
             params_with_key = dict(params)
             params_with_key["api_key"] = self._api_key
-            response_raw = request_with_retry(
-                "GET",
-                self._base_url(),
-                params=params_with_key,
-                headers=self._headers(),
-                timeout=TIMEOUT,
-            )
+            try:
+                response_raw = request_with_retry(
+                    "GET",
+                    self._base_url(),
+                    params=params_with_key,
+                    headers=self._headers(),
+                    timeout=TIMEOUT,
+                    max_retry_wait_seconds=max_retry_wait,
+                    before_attempt=_before_attempt,
+                )
+            except RuntimeError:
+                break
             payload = decode_json_object(response_raw, "SAM.gov")
 
             total_records_from_api = int(payload.get("totalRecords", 0))
@@ -388,7 +427,12 @@ class SamConnector(BaseConnector):
             "window_start": window_start,
             "window_end": window_end,
             "ncode": str(ncode) if ncode is not None else None,
+            "attempts_used": attempts_used,
+            "budget_date": budget_date,
+            "stop_reason": stop_reason,
         }
+        if stop_reason == "quota_budget_reached":
+            final_checkpoint["status"] = "quota_limited"
         return pages, final_checkpoint
 
     def extract_incremental(

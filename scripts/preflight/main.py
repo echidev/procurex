@@ -45,6 +45,7 @@ def _build_ingest_command() -> str:
     page_size = cfg.get_sam_page_size()
     max_pages = cfg.get_sam_max_pages()
     parts += ["--page-size", str(page_size), "--max-pages", str(max_pages)]
+    parts += ["--max-requests", str(cfg.get_sam_max_requests_per_run()), "--daily-budget", str(cfg.get_sam_daily_request_budget())]
     return " ".join(parts)
 
 
@@ -64,6 +65,8 @@ def _print_text(report: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if not args.skip_sam_api:
+        print("[NOTE] SAM API preflight consumes 1 request quota. Use --skip-sam-api to save quota.", flush=True)
     report = run_preflight(
         target=args.target,
         write_test=bool(args.write_test),

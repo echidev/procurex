@@ -10,6 +10,32 @@ class ConnectorError(Exception):
     """Raised when a connector cannot complete an operation."""
 
 
+class RateLimitError(ConnectorError):
+    """Raised when upstream returns HTTP 429 Too Many Requests.
+
+    Attributes:
+        status: HTTP status code, normally 429.
+        retry_after_raw: Raw ``Retry-After`` header value, if present.
+        retry_after_at: Parsed future retry time (timezone-aware UTC), if valid.
+        attempts: Number of HTTP attempts made before giving up.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int = 429,
+        retry_after_raw: str | None = None,
+        retry_after_at: Any | None = None,
+        attempts: int = 1,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after_raw = retry_after_raw
+        self.retry_after_at = retry_after_at
+        self.attempts = attempts
+
+
 @dataclass(frozen=True)
 class RawPage:
     """A raw page returned by an extractor, together with metadata.

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from scripts.preflight.models import CheckResult
 from procurex.config.loader import get_config
+from scripts.preflight.models import CheckResult
 
 
 def _mask_account(account: str) -> str:
