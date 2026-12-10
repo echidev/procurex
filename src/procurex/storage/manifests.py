@@ -24,6 +24,19 @@ def load_idempotency_index(source: str, entity: str, fingerprint: str) -> dict[s
     return s3.download_json(key)
 
 
+def load_manifest_by_key(key: str) -> dict[str, Any]:
+    """Load manifest JSON by S3 key."""
+    return s3.download_json(key)
+
+
+def load_manifest(source: str, entity: str, run_date: str, run_id: str) -> dict[str, Any] | None:
+    """Load run manifest when present."""
+    key = manifest_key(source, entity, run_date, run_id)
+    if not s3.object_exists(key):
+        return None
+    return s3.download_json(key)
+
+
 def write_manifest(source: str, entity: str, run_date: str, run_id: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
     """Write run manifest and return upload metadata."""
     return s3.upload_json_with_hash(manifest_key(source, entity, run_date, run_id), manifest)

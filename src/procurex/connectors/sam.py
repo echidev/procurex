@@ -321,14 +321,15 @@ class SamConnector(BaseConnector):
                 effective_filters["ncode"] = ncode
 
         offset = 0
-        if checkpoint and str(checkpoint.get("mode", "initial")) == "initial":
+        if checkpoint:
             # Resume only when checkpoint matches same window/filter intent.
             same_window = (
                 str(checkpoint.get("window_start")) == window_start
                 and str(checkpoint.get("window_end")) == window_end
             )
             same_ncode = str(checkpoint.get("ncode")) == str(ncode) if ncode is not None else checkpoint.get("ncode") in (None, "")
-            if same_window and same_ncode:
+            same_mode = str(checkpoint.get("mode", "initial")) in {"initial", "incremental"}
+            if same_window and same_ncode and same_mode:
                 try:
                     offset = int(checkpoint.get("next_offset", checkpoint.get("last_offset", 0)))
                 except (TypeError, ValueError):
@@ -424,11 +425,22 @@ class SamConnector(BaseConnector):
         if (end - start).days > config.get_sam_max_window_days():
             # Clamp start to max window ending today; keep extraction bounded.
             start = end - timedelta(days=config.get_sam_max_window_days())
-        return self.extract_initial(
+
+        incremental_filters = dict(filters or {})
+        pages, checkpoint_state = self.extract_initial(
             window_start=start.isoformat(),
             window_end=end.isoformat(),
-            filters=filters,
+            filters=incremental_filters,
             page_size=page_size,
             checkpoint=checkpoint,
             max_pages=max_pages,
         )
+        checkpoint_state = {
+            **checkpoint_state,
+            "mode": "incremental",
+            "watermark": str(watermark),
+            "effective_window_start": start.isoformat(),
+            "effective_window_end": end.isoformat(),
+            "overlap_days": overlap_days,
+        }
+        return pages, checkpoint_state
