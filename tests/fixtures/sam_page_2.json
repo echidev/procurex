@@ -1,0 +1,14 @@
+{
+  "totalRecords": 2,
+  "limit": 1,
+  "offset": 1,
+  "data": [
+    {
+      "noticeId": "def456",
+      "title": "Second test opportunity",
+      "postedDate": "2025-01-02",
+      "type": "Solicitation",
+      "naicsCode": "541512"
+    }
+  ]
+}

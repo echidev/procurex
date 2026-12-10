@@ -1,0 +1,17 @@
+{
+  "results": [
+    {
+      "Award ID": "AWARD-1",
+      "Mod": "0",
+      "Action Date": "2025-01-01",
+      "Transaction Amount": 1000.0,
+      "Recipient Name": "Example Corp",
+      "Recipient UEI": "UEI123",
+      "Awarding Agency": "Test Agency"
+    }
+  ],
+  "page_metadata": {
+    "page": 1,
+    "hasNext": true
+  }
+}

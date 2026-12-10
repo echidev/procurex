@@ -1,0 +1,14 @@
+{
+  "totalRecords": 2,
+  "limit": 1,
+  "offset": 0,
+  "data": [
+    {
+      "noticeId": "abc123",
+      "title": "Test opportunity",
+      "postedDate": "2025-01-01",
+      "type": "Solicitation",
+      "naicsCode": "541512"
+    }
+  ]
+}
