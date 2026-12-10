@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from typing import Any
+
+from procurex.config.loader import get_config
+from procurex.connectors.sam import SamConnector
+from procurex.pipelines.ingest import run_extract
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="procurex ingest sam", description="Ingest SAM.gov opportunities")
+    parser.add_argument("--mode", choices=["initial", "incremental"], default=None)
+    parser.add_argument("--window-start", default=None)
+    parser.add_argument("--window-end", default=None)
+    parser.add_argument("--watermark", default=None)
+    parser.add_argument("--ncode", default=None)
+    parser.add_argument("--page-size", type=int, default=None)
+    parser.add_argument("--max-pages", type=int, default=None)
+    parser.add_argument("--run-id", default=None)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--no-manifest", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    return parser
+
+
+def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    cfg = get_config()
+    mode = args.mode or cfg.get_ingest_mode()
+    window_start = args.window_start or cfg.get_ingest_window_start()
+    window_end = args.window_end or cfg.get_ingest_window_end()
+    ncode = args.ncode or cfg.get_sam_naics()
+    filters = dict(cfg.get_ingest_filters())
+    if ncode:
+        filters["ncode"] = ncode
+    page_size = args.page_size or cfg.get_sam_page_size()
+    max_pages = args.max_pages or cfg.get_sam_max_pages()
+
+    if args.dry_run:
+        # Validate config-derived values without making network/S3 calls.
+        _ = cfg.get_sam_base_url()
+        _ = cfg.get_sam_max_window_days()
+        if mode == "initial":
+            if not window_start or not window_end:
+                raise ValueError("window_start and window_end are required for initial mode")
+        if mode == "incremental" and not args.watermark:
+            raise ValueError("watermark is required for incremental mode")
+        return {
+            "status": "dry_run",
+            "source": "sam_gov",
+            "entity": "opportunities",
+            "mode": mode,
+            "window_start": window_start,
+            "window_end": window_end,
+            "watermark": args.watermark,
+            "filters": filters,
+            "page_size": page_size,
+            "max_pages": max_pages,
+            "base_url": cfg.get_sam_base_url(),
+            "s3_bucket": cfg.get_s3_bucket(),
+            "resume": bool(args.resume),
+            "force": bool(args.force),
+            "write_manifest": not bool(args.no_manifest),
+        }
+
+    api_key = os.environ.get(cfg.sam.get("api_key_env", "SAM_API_KEY")) or cfg.get_sam_api_key()
+    connector = SamConnector(api_key=api_key)
+    return run_extract(
+        connector,
+        mode=mode,
+        window_start=window_start,
+        window_end=window_end,
+        watermark=args.watermark,
+        filters=filters,
+        page_size=page_size,
+        max_pages=max_pages,
+        run_id=args.run_id,
+        force=bool(args.force),
+        write_manifest=not bool(args.no_manifest),
+        resume=bool(args.resume),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    result = run_from_args(args)
+    print(json.dumps(result, indent=2, default=str))
+    return 0
