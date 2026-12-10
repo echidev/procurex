@@ -2,15 +2,60 @@ from __future__ import annotations
 
 import random
 import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import requests
 
-from procurex.connectors.base import ConnectorError
+from procurex.connectors.base import ConnectorError, RateLimitError
 
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_BACKOFF_SECONDS = 1.0
 DEFAULT_TIMEOUT = (5.0, 30.0)
+DEFAULT_MAX_RETRY_WAIT_SECONDS = 60.0
+
+
+def _parse_retry_after_at(value: str | None) -> datetime | None:
+    """Parse Retry-After into a future UTC datetime.
+
+    Returns None for missing, invalid, or past HTTP-date values.
+    Delta-seconds are converted relative to current UTC time.
+    """
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if stripped.isdigit():
+        now = datetime.now(UTC)
+        try:
+            return datetime.fromtimestamp(now.timestamp() + float(stripped), UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    try:
+        dt = parsedate_to_datetime(stripped)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    else:
+        dt = dt.astimezone(UTC)
+    if dt <= datetime.now(UTC):
+        return None
+    return dt
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Return seconds to wait, or None when Retry-After is not usable."""
+    at = _parse_retry_after_at(value)
+    if at is None:
+        return None
+    return max(0.0, at.timestamp() - datetime.now(UTC).timestamp())
+
 
 
 def request_with_retry(
@@ -20,66 +65,104 @@ def request_with_retry(
     max_retries: int = DEFAULT_MAX_RETRIES,
     backoff_seconds: float = DEFAULT_BACKOFF_SECONDS,
     timeout: tuple[float, float] = DEFAULT_TIMEOUT,
+    max_retry_wait_seconds: float = DEFAULT_MAX_RETRY_WAIT_SECONDS,
+    retry_on_429: bool = True,
+    before_attempt: Callable[[int, int], None] | None = None,
     **kwargs: Any,
 ) -> requests.Response:
-    """Perform an HTTP request with bounded exponential back‑off and jitter.
+    """Perform an HTTP request with bounded exponential back-off and jitter.
 
-    Retries on:
-
-    * :class:`requests.Timeout` or :class:`requests.ConnectionError`
-    * HTTP ``5xx`` responses
-    * HTTP ``429`` responses (honours ``Retry-After`` when present)
-
-    Any other ``4xx`` response is raised immediately as
-    :class:`~procurex.connectors.base.ConnectorError`.
+    Retries on timeouts/connection errors and 5xx responses. HTTP 429 is
+    retried only when ``retry_on_429`` is True; SAM rate-limit handling uses
+    terminal 429 handling instead.
 
     Args:
-        method: HTTP method (``"GET"``, ``"POST"``, …).
+        method: HTTP method (``"GET"``, ``"POST"``, ...).
         url: Target URL.
-        max_retries: Maximum number of retries (default 3).  A value of ``0``
-            means a single attempt with no retries.
-        backoff_seconds: Base delay in seconds for exponential back‑off.
-        timeout: ``(connect, read)`` timeout tuple passed to ``requests``.
-        **kwargs: Additional keyword arguments forwarded to
-            ``requests.request`` (e.g. ``params`` or ``json``).
+        max_retries: Maximum number of retries. ``0`` means one attempt.
+        backoff_seconds: Base delay for exponential back-off.
+        timeout: (connect, read) timeout tuple passed to ``requests``.
+        max_retry_wait_seconds: Upper bound for retry wait.
+        retry_on_429: Whether 429 may be retried using Retry-After/backoff.
+        before_attempt: Callback called before each attempt.
 
     Returns:
-        A :class:`requests.Response` with a successful status code.
+        A successful :class:`requests.Response`.
 
     Raises:
-        ConnectorError: If all retries are exhausted or a non‑retryable
-            ``4xx``/``5xx`` status is received.
+        RateLimitError: When HTTP 429 is returned and retry is disabled or exhausted.
+        ConnectorError: When retries are exhausted or a non-retryable status is returned.
     """
     last_error: Exception | None = None
+    last_status: int | None = None
+    last_retry_after: str | None = None
+    total_attempts = max_retries + 1
+
     for attempt in range(max_retries + 1):
+        if before_attempt is not None:
+            before_attempt(attempt + 1, total_attempts)
         try:
             response = requests.request(method, url, timeout=timeout, **kwargs)
         except (requests.ConnectionError, requests.Timeout) as exc:
             last_error = exc
             if attempt == max_retries:
                 break
-            # exponential back‑off + a small random jitter
-            time.sleep(backoff_seconds * (2**attempt) + random.uniform(0, 0.5))
-            continue
-
-        # retry on 429 or 5xx
-        if response.status_code == 429 or 500 <= response.status_code < 600:
-            if attempt == max_retries:
-                break
-            retry_after = response.headers.get("Retry-After")
-            if retry_after is not None and retry_after.strip().isdigit():
-                delay = float(retry_after)
-            else:
-                delay = backoff_seconds * (2**attempt) + random.uniform(0, 0.5)
+            delay = min(max_retry_wait_seconds, backoff_seconds * (2**attempt) + random.uniform(0, 0.5))
             time.sleep(delay)
             continue
 
-        # any other non‑2xx status is treated as an error
+        if response.status_code == 429:
+            last_status = 429
+            last_retry_after = response.headers.get("Retry-After")
+            retry_after_at = _parse_retry_after_at(last_retry_after)
+            if not retry_on_429:
+                raise RateLimitError(
+                    f"SAM rate limited after {attempt + 1} attempt(s) (last_status=429, retry_after={last_retry_after!r})",
+                    status=429,
+                    retry_after_raw=last_retry_after,
+                    retry_after_at=retry_after_at,
+                    attempts=attempt + 1,
+                )
+            if attempt == max_retries:
+                raise RateLimitError(
+                    f"Request to {url} rate limited after {attempt + 1} attempt(s) (last_status=429, retry_after={last_retry_after!r})",
+                    status=429,
+                    retry_after_raw=last_retry_after,
+                    retry_after_at=retry_after_at,
+                    attempts=attempt + 1,
+                )
+            retry_after = _parse_retry_after(last_retry_after)
+            if retry_after is None:
+                retry_after = backoff_seconds * (2**attempt) + random.uniform(0, 0.5)
+            delay = min(max_retry_wait_seconds, retry_after)
+            time.sleep(delay)
+            continue
+
+        # retry on 5xx
+        if 500 <= response.status_code < 600:
+            last_status = response.status_code
+            last_retry_after = response.headers.get("Retry-After")
+            if attempt == max_retries:
+                break
+            retry_after = _parse_retry_after(last_retry_after)
+            if retry_after is None:
+                retry_after = backoff_seconds * (2**attempt) + random.uniform(0, 0.5)
+            delay = min(max_retry_wait_seconds, retry_after)
+            time.sleep(delay)
+            continue
+
+        # any other non-2xx status is treated as an error
         if response.status_code >= 400:
             raise ConnectorError(f"HTTP {response.status_code} returned by {url}")
 
         return response
 
-    raise ConnectorError(
-        f"Request to {url} failed after {max_retries} retries"
-    ) from last_error
+    details: list[str] = [f"attempts={total_attempts}"]
+    if last_status is not None:
+        details.append(f"last_status={last_status}")
+    if last_retry_after:
+        details.append(f"retry_after={last_retry_after!r}")
+    if last_error is not None:
+        details.append(f"last_error={type(last_error).__name__}:{last_error}")
+    detail_str = ", ".join(details)
+    raise ConnectorError(f"Request to {url} failed after {max_retries} retries ({detail_str})") from last_error

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 from procurex.core._util import parse_iso_date, utc_today
 
-__all__ = ["parse_iso_date", "utc_today", "utc_now_iso"]
+__all__ = ["parse_iso_date", "utc_now_iso", "utc_today"]
 
 
 def utc_now_iso() -> str:

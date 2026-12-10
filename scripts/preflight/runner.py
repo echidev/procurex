@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from scripts.preflight.checks.aws_auth import check_aws_auth
 from scripts.preflight.checks.config import check_runtime_config

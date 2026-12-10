@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import os
 
-from scripts.preflight.models import CheckResult
 from procurex.connectors.base import ConnectorError
 from procurex.connectors.sam import SamConnector
+from scripts.preflight.models import CheckResult
 
 
 def check_sam_api() -> CheckResult:
@@ -22,11 +22,12 @@ def check_sam_api() -> CheckResult:
         return CheckResult(
             name="sam.api",
             status="PASS",
-            message="SAM.gov API reachable and responded",
+            message="SAM.gov API reachable and responded (consumed 1 request)",
             details={
                 "status": result.get("status"),
                 "totalRecords": result.get("totalRecords"),
                 "endpoint": "sam.gov opportunities search",
+                "quota_cost_requests": 1,
             },
         )
     except ConnectorError as exc:

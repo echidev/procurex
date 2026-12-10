@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import uuid
 
-from scripts.preflight.models import CheckResult
 from procurex.config.loader import get_config
+from scripts.preflight.models import CheckResult
 
 
 def check_s3_bucket(*, write_test: bool = False) -> CheckResult:

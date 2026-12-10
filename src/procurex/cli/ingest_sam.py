@@ -19,6 +19,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ncode", default=None)
     parser.add_argument("--page-size", type=int, default=None)
     parser.add_argument("--max-pages", type=int, default=None)
+    parser.add_argument("--max-requests", type=int, default=None)
+    parser.add_argument("--daily-budget", type=int, default=None)
+    parser.add_argument("--request-delay", type=float, default=None)
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--force", action="store_true")
@@ -39,6 +42,10 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
         filters["ncode"] = ncode
     page_size = args.page_size or cfg.get_sam_page_size()
     max_pages = args.max_pages or cfg.get_sam_max_pages()
+    max_requests = args.max_requests or cfg.get_sam_max_requests_per_run()
+    daily_budget = args.daily_budget or cfg.get_sam_daily_request_budget()
+    request_delay = args.request_delay if args.request_delay is not None else cfg.get_sam_request_delay_seconds()
+    max_retry_wait = cfg.get_sam_max_retry_wait_seconds()
 
     # For incremental resume, allow watermark to be omitted and resolved from checkpoint.
     if mode == "incremental" and not watermark and args.resume:
@@ -49,15 +56,14 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
             if isinstance(cp, dict):
                 watermark = cp.get("watermark") or cp.get("window_end") or cp.get("effective_window_end")
         except Exception:
-            watermark = watermark
+            pass
 
     if args.dry_run:
         # Validate config-derived values without making network/S3 calls.
         _ = cfg.get_sam_base_url()
         _ = cfg.get_sam_max_window_days()
-        if mode == "initial":
-            if not window_start or not window_end:
-                raise ValueError("window_start and window_end are required for initial mode")
+        if mode == "initial" and (not window_start or not window_end):
+            raise ValueError("window_start and window_end are required for initial mode")
         if mode == "incremental" and not watermark and not args.resume:
             raise ValueError("watermark is required for incremental mode")
 
@@ -108,6 +114,11 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "fingerprint": fingerprint,
             "page_size": page_size,
             "max_pages": max_pages,
+            "max_requests_per_run": max_requests,
+            "daily_request_budget": daily_budget,
+            "request_delay_seconds": request_delay,
+            "max_retry_wait_seconds": max_retry_wait,
+            "quota_note": "SAM daily quota is role-based and not published; daily_request_budget is operator-controlled.",
             "base_url": cfg.get_sam_base_url(),
             "s3_bucket": cfg.get_s3_bucket(),
             "resume": bool(args.resume),
@@ -116,7 +127,13 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     api_key = os.environ.get(cfg.sam.get("api_key_env", "SAM_API_KEY")) or cfg.get_sam_api_key()
+    # apply CLI overrides into config-like connector behavior via env-free monkey patch on instance
     connector = SamConnector(api_key=api_key)
+    # stash runtime tuning on connector for extract path
+    connector._max_requests_override = max_requests  # type: ignore[attr-defined]
+    connector._daily_budget_override = daily_budget  # type: ignore[attr-defined]
+    connector._request_delay_override = request_delay  # type: ignore[attr-defined]
+    connector._max_retry_wait_override = max_retry_wait  # type: ignore[attr-defined]
     return run_extract(
         connector,
         mode=mode,

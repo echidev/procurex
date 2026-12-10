@@ -25,6 +25,9 @@ sam:
   page_size: 100
   max_pages: 10
   max_requests_per_run: 10
+  daily_request_budget: 1000
+  request_delay_seconds: 1.0
+  max_retry_wait_seconds: 60
   max_window_days: 365
   incremental_overlap_days: 1
   naics: "541512"

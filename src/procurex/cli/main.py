@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Sequence
+from collections.abc import Sequence
 
 from procurex.cli import ingest_sam
 
@@ -22,6 +22,9 @@ def build_parser() -> argparse.ArgumentParser:
     sam.add_argument("--ncode", default=None)
     sam.add_argument("--page-size", type=int, default=None)
     sam.add_argument("--max-pages", type=int, default=None)
+    sam.add_argument("--max-requests", type=int, default=None)
+    sam.add_argument("--daily-budget", type=int, default=None)
+    sam.add_argument("--request-delay", type=float, default=None)
     sam.add_argument("--run-id", default=None)
     sam.add_argument("--resume", action="store_true")
     sam.add_argument("--force", action="store_true")
