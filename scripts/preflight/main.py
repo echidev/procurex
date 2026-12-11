@@ -17,7 +17,7 @@ from scripts.preflight.runner import run_preflight
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run PROCUREX preflight checks before ingestion")
-    parser.add_argument("--target", choices=["sam", "all"], default="sam")
+    parser.add_argument("--target", choices=["sam", "all", "usaspending"], default="sam")
     parser.add_argument("--format", choices=["text", "json"], default="text")
     parser.add_argument("--write-test", action="store_true", help="Write/delete a small S3 preflight object")
     parser.add_argument("--skip-aws", action="store_true")
@@ -59,13 +59,16 @@ def _print_text(report: dict) -> None:
         f"ok={summary['ok']} pass={counts['PASS']} fail={counts['FAIL']} warn={counts['WARN']} skip={counts['SKIP']}"
     )
     if summary["ok"]:
-        print("Ingat command untuk ingest:")
-        print(_build_ingest_command())
+        if report["summary"]["target"] == "usaspending":
+            print("USAspending preflight OK. Ingest CLI untuk USAspending belum tersedia.")
+        else:
+            print("Ingat command untuk ingest:")
+            print(_build_ingest_command())
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if not args.skip_sam_api:
+    if args.target in {"sam", "all"} and not args.skip_sam_api:
         print("[NOTE] SAM API preflight consumes 1 request quota. Use --skip-sam-api to save quota.", flush=True)
     report = run_preflight(
         target=args.target,

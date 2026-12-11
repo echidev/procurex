@@ -392,21 +392,46 @@ class UsaSpendingConnector(BaseConnector):
             A dict serialisable as JSON for the POST body.
         """
         # Base fields expected by USAspending API
-        base: dict[str, Any] = {
-            "award_type_codes": filters.get("award_type_codes", ["A", "B", "C", "D"]),
-            "naics_codes": filters.get("naics_codes", ["541512"]),
-            "time_period": {
-                "start_date": window_start,
-                "end_date": window_end,
+        config = get_config()
+        date_type = str(filters.get("date_type") or config.usaspending.get("date_type") or "last_modified_date")
+        naics_codes_raw = filters.get("naics_codes")
+        if naics_codes_raw is None:
+            default_naics = str(filters.get("naics_code") or "541512")
+            naics_codes = [default_naics]
+        elif isinstance(naics_codes_raw, dict):
+            # Contract shows require/exclude object, but live API v2 rejects it.
+            # Normalize to the live-accepted array form.
+            require = naics_codes_raw.get("require", [])
+            naics_codes = (
+                [str(v) for v in require]
+                if isinstance(require, list)
+                else [str(require)]
+            )
+        elif isinstance(naics_codes_raw, str):
+            naics_codes = [naics_codes_raw]
+        else:
+            naics_codes = [str(v) for v in naics_codes_raw]
+
+        request_payload: dict[str, Any] = {
+            "filters": {
+                "award_type_codes": filters.get("award_type_codes", ["A", "B", "C", "D"]),
+                "naics_codes": naics_codes,
+                "time_period": [
+                    {
+                        "start_date": window_start,
+                        "end_date": window_end,
+                        "date_type": date_type,
+                    }
+                ],
             },
-            "award_type": filters.get("award_type"),
-            "naics_code": filters.get("naics_code"),
+            "fields": list(DEFAULT_FIELDS),
+            "page": page,
+            "limit": page_size,
+            "sort": "Action Date",
+            "order": "desc",
         }
 
-        # Add optional filter fields if present
         if "contract_type_codes" in filters:
-            base["contract_type_codes"] = filters["contract_type_codes"]
-        if "date_type" in filters:
-            base["date_type"] = filters["date_type"]
+            request_payload["filters"]["contract_type_codes"] = filters["contract_type_codes"]
 
-        return base
+        return request_payload

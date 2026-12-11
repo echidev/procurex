@@ -78,6 +78,11 @@ def test_health_check(request_with_retry_mock, upload_json_mock):
     status = connector.health_check()
     assert status["status"] == "ok"
     assert status["totalCount"] == 2
+    payload = request_with_retry_mock["last_kwargs"]["json"]
+    assert payload["filters"]["naics_codes"] == ["541512"]
+    assert payload["filters"]["time_period"][0]["date_type"] == "last_modified_date"
+    assert payload["limit"] == 1
+    assert payload["page"] == 1
 
 
 def test_extract_initial_two_pages(request_with_retry_mock, upload_json_mock):

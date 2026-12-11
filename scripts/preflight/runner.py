@@ -8,21 +8,28 @@ from scripts.preflight.checks.config import check_runtime_config
 from scripts.preflight.checks.env import check_aws_env, check_sam_env
 from scripts.preflight.checks.s3_bucket import check_s3_bucket
 from scripts.preflight.checks.sam_api import check_sam_api
+from scripts.preflight.checks.usaspending_api import (
+    check_usaspending_config,
+    check_usaspending_freshness,
+    check_usaspending_transaction_api,
+)
 from scripts.preflight.models import CheckResult
+
+VALID_TARGETS = {"sam", "all", "usaspending"}
 
 
 def _skip_check(name: str, reason: str) -> CheckResult:
     return CheckResult(name=name, status="SKIP", message=reason, details={})
 
 
-def _make_steps(*, target: str, write_test: bool, skip_aws: bool, skip_sam_api: bool) -> list[tuple[str, Callable[..., CheckResult]]]:
+def _sam_steps(*, write_test: bool, skip_aws: bool, skip_sam_api: bool) -> list[tuple[str, Callable[..., CheckResult]]]:
     steps: list[tuple[str, Callable[..., CheckResult]]] = []
 
     steps.append(("env.sam_api_key", check_sam_env))
     steps.append(("env.aws_credentials", check_aws_env))
     steps.append(("config.runtime", check_runtime_config))
-
     steps.append(("sam.api", (lambda: check_sam_api()) if not skip_sam_api else (lambda: _skip_check("sam.api", "SAM API check skipped by flag"))))
+
     if skip_aws:
         steps.append(("aws.auth", (lambda: _skip_check("aws.auth", "AWS auth check skipped by flag"))))
         steps.append(("s3.bucket", (lambda: _skip_check("s3.bucket", "S3 bucket check skipped by flag"))))
@@ -30,31 +37,30 @@ def _make_steps(*, target: str, write_test: bool, skip_aws: bool, skip_sam_api: 
         steps.append(("aws.auth", check_aws_auth))
         steps.append(("s3.bucket", lambda: check_s3_bucket(write_test=write_test)))
 
+    return steps
+
+
+def _usaspending_steps() -> list[tuple[str, Callable[..., CheckResult]]]:
+    return [
+        ("config.usaspending", check_usaspending_config),
+        ("usaspending.freshness", check_usaspending_freshness),
+        ("usaspending.transaction_api", check_usaspending_transaction_api),
+    ]
+
+
+def _make_steps(*, target: str, write_test: bool, skip_aws: bool, skip_sam_api: bool) -> list[tuple[str, Callable[..., CheckResult]]]:
+    if target == "usaspending":
+        return _usaspending_steps()
+    steps = _sam_steps(write_test=write_test, skip_aws=skip_aws, skip_sam_api=skip_sam_api)
     if target == "all":
-        def _usaspending() -> CheckResult:
-            try:
-                from procurex.connectors.usaspending import UsaSpendingConnector
-
-                usa = UsaSpendingConnector(entity="transactions")
-                data = usa.health_check()
-                return CheckResult(
-                    name="usaspending.api",
-                    status="PASS",
-                    message="USAspending API reachable and responded",
-                    details={"status": data.get("status"), "totalCount": data.get("totalCount")},
-                )
-            except Exception as exc:
-                return CheckResult(name="usaspending.api", status="FAIL", message=f"USAspending check failed: {exc}")
-
-        steps.append(("usaspending.api", _usaspending))
-
+        steps.extend(_usaspending_steps())
     return steps
 
 
 def run_preflight(*, target: str = "sam", write_test: bool = False, skip_aws: bool = False, skip_sam_api: bool = False) -> dict[str, Any]:
     """Run preflight checks for ingestion readiness."""
-    if target not in {"sam", "all"}:
-        raise ValueError("target must be 'sam' or 'all'")
+    if target not in VALID_TARGETS:
+        raise ValueError(f"target must be one of {sorted(VALID_TARGETS)}")
 
     results: list[CheckResult] = []
     for name, func in _make_steps(target=target, write_test=write_test, skip_aws=skip_aws, skip_sam_api=skip_sam_api):

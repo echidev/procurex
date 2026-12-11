@@ -28,3 +28,42 @@ def test_run_preflight_fail_exit_condition(monkeypatch):
 
     report = runner.run_preflight(target="sam", skip_aws=True, skip_sam_api=True)
     assert report["summary"]["ok"] is False
+
+
+def test_run_preflight_usaspending_target(monkeypatch):
+    called = []
+
+    def fake_config():
+        called.append("config")
+        return CheckResult("config.usaspending", "PASS", "ok")
+
+    def fake_freshness():
+        called.append("freshness")
+        return CheckResult("usaspending.freshness", "PASS", "ok")
+
+    def fake_api():
+        called.append("api")
+        return CheckResult("usaspending.transaction_api", "PASS", "ok")
+
+    monkeypatch.setattr(runner, "check_usaspending_config", fake_config)
+    monkeypatch.setattr(runner, "check_usaspending_freshness", fake_freshness)
+    monkeypatch.setattr(runner, "check_usaspending_transaction_api", fake_api)
+
+    report = runner.run_preflight(target="usaspending")
+    assert report["summary"]["ok"] is True
+    assert report["summary"]["target"] == "usaspending"
+    assert [item["name"] for item in report["results"]] == [
+        "config.usaspending",
+        "usaspending.freshness",
+        "usaspending.transaction_api",
+    ]
+    assert called == ["config", "freshness", "api"]
+
+
+def test_run_preflight_rejects_invalid_target():
+    try:
+        runner.run_preflight(target="invalid")
+    except ValueError as exc:
+        assert "target must be one of" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
