@@ -481,13 +481,23 @@ def run_extract(
         }
         connector.write_checkpoint(final_checkpoint)
 
-        manifest["status"] = "completed"
+        checkpoint_status = str(checkpoint_state.get("status") or "")
+        if checkpoint_status == "truncated":
+            logger.warning(
+                "extraction truncated by max_pages: source=%s entity=%s run_id=%s stop_reason=%s",
+                connector.source_name,
+                connector.entity_name,
+                resolved_run_id,
+                checkpoint_state.get("stop_reason"),
+            )
+
+        manifest["status"] = checkpoint_status or "completed"
         manifest["finished_at"] = _now_iso()
         manifest["checkpoint"] = final_checkpoint
         manifest["pages_requested"] = len(manifest.get("pages", []))
         manifest["pages_succeeded"] = len(manifest.get("object_uris", []))
         manifest["objects_written"] = len(manifest.get("object_uris", []))
-        _progress(f"[DONE] ingest status=completed pages={manifest['pages_succeeded']} records={manifest['records_received']} manifest_uri={manifest_uri}")
+        _progress(f"[DONE] ingest status={manifest['status']} pages={manifest['pages_succeeded']} records={manifest['records_received']} manifest_uri={manifest_uri}")
 
         if write_manifest:
             manifest_upload = manifest_store.write_manifest(
@@ -498,23 +508,26 @@ def run_extract(
             manifest["manifest_key"] = manifest_upload["key"]
             manifest["manifest_sha256"] = manifest_upload["sha256"]
 
-            idem_index = {
-                "fingerprint": fingerprint,
-                "status": "completed",
-                "run_id": resolved_run_id,
-                "source": connector.source_name,
-                "entity": connector.entity_name,
-                "mode": mode,
-                "manifest_uri": manifest_uri,
-                "manifest_key": manifest_upload["key"],
-                "object_uris": manifest.get("object_uris", []),
-                "checkpoint": final_checkpoint,
-                "canonical_request": canonical_request,
-                "updated_at": manifest["finished_at"],
-            }
-            manifest_store.write_idempotency_index(
-                connector.source_name, connector.entity_name, fingerprint, idem_index
-            )
+            # Only write idempotency index when extraction completed fully.
+            # Truncated/partial runs should not be treated as idempotent duplicates.
+            if manifest["status"] == "completed":
+                idem_index = {
+                    "fingerprint": fingerprint,
+                    "status": "completed",
+                    "run_id": resolved_run_id,
+                    "source": connector.source_name,
+                    "entity": connector.entity_name,
+                    "mode": mode,
+                    "manifest_uri": manifest_uri,
+                    "manifest_key": manifest_upload["key"],
+                    "object_uris": manifest.get("object_uris", []),
+                    "checkpoint": final_checkpoint,
+                    "canonical_request": canonical_request,
+                    "updated_at": manifest["finished_at"],
+                }
+                manifest_store.write_idempotency_index(
+                    connector.source_name, connector.entity_name, fingerprint, idem_index
+                )
 
         connector.emit_run_metrics(
             {
@@ -522,7 +535,7 @@ def run_extract(
                 "source": connector.source_name,
                 "entity": connector.entity_name,
                 "mode": mode,
-                "status": "completed",
+                "status": manifest["status"],
                 "started_at": started_at,
                 "finished_at": manifest["finished_at"],
                 "pages_requested": manifest["pages_requested"],

@@ -22,8 +22,8 @@ aws:
 
 sam:
   api_key_env: SAM_API_KEY
-  page_size: 100
-  max_pages: 10
+  page_size: 1000
+  max_pages: 500
   max_requests_per_run: 10
   daily_request_budget: 1000
   request_delay_seconds: 1.0
@@ -39,7 +39,7 @@ usaspending:
     - transactions
     - awards
   page_size: 100
-  max_pages: 100
+  max_pages: 2000
   max_window_days: 365
   incremental_overlap_days: 7
   date_type: last_modified_date
@@ -48,7 +48,7 @@ usaspending:
 
 ingest:
   mode: initial
-  window_start: "2025-10-01"
-  window_end: "2025-12-31"
+  window_start: "2019-01-01"
+  window_end: "2026-12-31"
   filters:
     ncode: "541512"

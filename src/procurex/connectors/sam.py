@@ -19,7 +19,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from procurex.config.loader import get_config
-from procurex.connectors.base import BaseConnector, ConnectorError, RawPage
+from procurex.connectors.base import BaseConnector, ConnectorError, RateLimitError, RawPage
 from procurex.connectors.http import request_with_retry
 from procurex.core._util import decode_json_object, parse_iso_date, utc_today
 from procurex.storage import request_budget
@@ -345,6 +345,7 @@ class SamConnector(BaseConnector):
 
         pages: list[RawPage] = []
         records_seen = 0
+        total_records_from_api = 0
         budget_date = utc_today().isoformat()
         budget_run_id = str((checkpoint or {}).get("run_id") or uuid.uuid4().hex)
         budget = int(getattr(self, "_daily_budget_override", None) or config.get_sam_daily_request_budget())
@@ -394,6 +395,17 @@ class SamConnector(BaseConnector):
                     max_retry_wait_seconds=max_retry_wait,
                     before_attempt=_before_attempt,
                 )
+            except RateLimitError as exc:
+                stop_reason = "rate_limited"
+                request_budget.mark_rate_limited(
+                    source=SOURCE_NAME,
+                    entity=ENTITY_NAME,
+                    date_utc=budget_date,
+                    budget=budget,
+                    run_id=budget_run_id,
+                    cooldown_until=exc.retry_after_at,
+                )
+                break
             except RuntimeError:
                 break
             payload = decode_json_object(response_raw, "SAM.gov")
@@ -415,11 +427,17 @@ class SamConnector(BaseConnector):
             offset += effective_page_size
 
             if total_records_from_api <= 0:
+                stop_reason = "no_more_records"
                 break
             if records_seen >= total_records_from_api:
                 break
             if record_count <= 0:
+                stop_reason = "empty_page"
                 break
+
+        # Detect truncation: stopped by cap (max_requests) while API had more records.
+        if stop_reason in (None, "") and pages and total_records_from_api > 0 and records_seen < total_records_from_api:
+            stop_reason = "max_pages_reached"
 
         final_checkpoint = {
             "last_offset": offset,
@@ -431,9 +449,14 @@ class SamConnector(BaseConnector):
             "attempts_used": attempts_used,
             "budget_date": budget_date,
             "stop_reason": stop_reason,
+            "total_records": total_records_from_api,
         }
         if stop_reason == "quota_budget_reached":
             final_checkpoint["status"] = "quota_limited"
+        if stop_reason == "rate_limited":
+            final_checkpoint["status"] = "rate_limited"
+        if stop_reason == "max_pages_reached":
+            final_checkpoint["status"] = "truncated"
         return pages, final_checkpoint
 
     def extract_incremental(

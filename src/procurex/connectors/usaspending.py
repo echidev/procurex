@@ -346,6 +346,9 @@ class UsaSpendingConnector(BaseConnector):
         records_received = prior_records_seen
         last_page_seen = start_page - 1
 
+        stop_reason: str | None = None
+        last_has_next: bool | None = None
+        page_num = start_page - 1
         for page_num in range(start_page, effective_max_pages + 1):
             payload["page"] = page_num
 
@@ -377,10 +380,29 @@ class UsaSpendingConnector(BaseConnector):
             records_received += record_count
             last_page_seen = page_num
 
+            has_next = page_metadata.get("hasNext")
+            if has_next is None:
+                has_next = page_metadata.get("has_next")
+            last_has_next = bool(has_next) if has_next is not None else None
+
+            if record_count <= 0:
+                stop_reason = "empty_page"
+                break
+            if last_has_next is False:
+                stop_reason = "no_more_pages"
+                break
             if total_records_from_api > 0 and records_received >= total_records_from_api:
+                stop_reason = "reached_total"
                 break
-            if record_count < effective_page_size:
+            if last_has_next is None and record_count < effective_page_size:
+                stop_reason = "short_page"
                 break
+            if page_num >= effective_max_pages:
+                stop_reason = "max_pages_reached"
+                break
+        else:
+            if all_pages:
+                stop_reason = "max_pages_reached"
 
         last_page_seen = page_num if all_pages else start_page - 1
         final_checkpoint = {
@@ -389,7 +411,11 @@ class UsaSpendingConnector(BaseConnector):
             "records_seen": records_received,
             "window_start": window_start,
             "window_end": window_end,
+            "stop_reason": stop_reason,
+            "has_next": last_has_next,
         }
+        if stop_reason == "max_pages_reached" and last_has_next is not False:
+            final_checkpoint["status"] = "truncated"
         return all_pages, final_checkpoint
 
     def extract_incremental(
