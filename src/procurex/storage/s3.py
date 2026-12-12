@@ -41,10 +41,10 @@ def _region_name() -> str | None:
     if region:
         return region
     try:
-        from procurex.config.loader import get_config
+        from procurex.config.loader import ConfigError, get_config
 
         return get_config().get_s3_region()
-    except Exception:
+    except ConfigError:
         return None
 
 

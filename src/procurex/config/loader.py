@@ -177,6 +177,15 @@ class AppConfig:
     def get_usaspending_page_size(self) -> int:
         return int(self.usaspending.get("page_size", 100))
 
+    def get_usaspending_date_type(self) -> str:
+        return str(self.usaspending.get("date_type", "last_modified_date"))
+
+    def get_usaspending_max_window_days(self) -> int:
+        value = int(self.usaspending.get("max_window_days", 365))
+        if value <= 0:
+            raise ConfigError("config.yaml: usaspending.max_window_days must be > 0")
+        return value
+
     def get_usaspending_max_pages(self) -> int:
         return int(self.usaspending.get("max_pages", 100))
 

@@ -141,3 +141,46 @@ def test_entity_awards():
     """The connector must accept the ``awards`` entity."""
     connector = UsaSpendingConnector(entity="awards")
     assert connector.entity_name == "awards"
+
+
+def test_transaction_payload_uses_transaction_fields():
+    """Transaction payloads must request transaction-specific fields."""
+    connector = UsaSpendingConnector(entity="transactions")
+    payload = connector._build_payload(
+        window_start="2025-01-01",
+        window_end="2025-01-31",
+        filters={},
+        page=1,
+        page_size=10,
+    )
+    assert "Transaction Amount" in payload["fields"]
+    assert payload["sort"] == "Action Date"
+    assert payload["sort"] in payload["fields"]
+
+
+def test_award_payload_excludes_transaction_only_fields():
+    """Award payloads must not request fields the award endpoint rejects."""
+    connector = UsaSpendingConnector(entity="awards")
+    payload = connector._build_payload(
+        window_start="2025-01-01",
+        window_end="2025-01-31",
+        filters={},
+        page=1,
+        page_size=10,
+    )
+    fields = payload["fields"]
+    for banned in ("Mod", "Action Date", "Action Type", "Transaction Amount", "internal_id"):
+        assert banned not in fields
+    assert payload["sort"] == "Award Amount"
+    assert payload["sort"] in fields
+
+
+def test_award_health_check_uses_award_endpoint_and_fields(request_with_retry_mock, upload_json_mock):
+    """Award health checks must hit the award endpoint with award fields."""
+    connector = UsaSpendingConnector(entity="awards")
+    status = connector.health_check()
+    assert status["status"] == "ok"
+    assert request_with_retry_mock["last_url"].endswith("/spending_by_award/")
+    payload = request_with_retry_mock["last_kwargs"]["json"]
+    assert "Transaction Amount" not in payload["fields"]
+    assert payload["sort"] == "Award Amount"

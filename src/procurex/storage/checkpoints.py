@@ -44,12 +44,18 @@ def is_checkpoint_compatible(
         return False, "entity_mismatch"
     if str(checkpoint.get("mode", mode)) != mode:
         return False, "mode_mismatch"
-    if window_start is not None and checkpoint.get("window_start") not in (None, ""):
-        if str(checkpoint.get("window_start")) != str(window_start):
-            return False, "window_start_mismatch"
-    if window_end is not None and checkpoint.get("window_end") not in (None, ""):
-        if str(checkpoint.get("window_end")) != str(window_end):
-            return False, "window_end_mismatch"
+    if (
+        window_start is not None
+        and checkpoint.get("window_start") not in (None, "")
+        and str(checkpoint.get("window_start")) != str(window_start)
+    ):
+        return False, "window_start_mismatch"
+    if (
+        window_end is not None
+        and checkpoint.get("window_end") not in (None, "")
+        and str(checkpoint.get("window_end")) != str(window_end)
+    ):
+        return False, "window_end_mismatch"
     cp_ncode = checkpoint.get("ncode")
     if ncode is not None and cp_ncode not in (None, "") and str(cp_ncode) != str(ncode):
         return False, "ncode_mismatch"

@@ -348,7 +348,8 @@ class SamConnector(BaseConnector):
         budget_date = utc_today().isoformat()
         budget_run_id = str((checkpoint or {}).get("run_id") or uuid.uuid4().hex)
         budget = int(getattr(self, "_daily_budget_override", None) or config.get_sam_daily_request_budget())
-        request_delay = float(getattr(self, "_request_delay_override", None) if getattr(self, "_request_delay_override", None) is not None else config.get_sam_request_delay_seconds())
+        request_delay_override = getattr(self, "_request_delay_override", None)
+        request_delay = float(request_delay_override) if request_delay_override is not None else config.get_sam_request_delay_seconds()
         max_retry_wait = float(getattr(self, "_max_retry_wait_override", None) or config.get_sam_max_retry_wait_seconds())
         attempts_used = 0
         stop_reason: str | None = None

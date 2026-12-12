@@ -132,3 +132,38 @@ def check_usaspending_transaction_api() -> CheckResult:
             message=f"USAspending transaction search failed: {exc}",
             details={},
         )
+
+
+def check_usaspending_award_api() -> CheckResult:
+    """Check USAspending award search POST endpoint.
+
+    The award endpoint uses a different field set than the transaction endpoint,
+    so a dedicated check catches payload regressions that only surface there.
+    """
+    try:
+        connector = UsaSpendingConnector(entity="awards")
+        result = connector.health_check()
+        return CheckResult(
+            name="usaspending.award_api",
+            status="PASS",
+            message="USAspending award search reachable and responded",
+            details={
+                "status": result.get("status"),
+                "totalCount": result.get("totalCount"),
+                "quota_cost_requests": 1,
+            },
+        )
+    except ConnectorError as exc:
+        return CheckResult(
+            name="usaspending.award_api",
+            status="FAIL",
+            message=f"USAspending award search failed: {exc}",
+            details={},
+        )
+    except Exception as exc:
+        return CheckResult(
+            name="usaspending.award_api",
+            status="FAIL",
+            message=f"USAspending award search failed: {exc}",
+            details={},
+        )

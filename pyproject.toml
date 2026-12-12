@@ -15,11 +15,32 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "mypy>=1.11,<2.0",
     "pytest>=8,<9",
+    "ruff>=0.6,<1.0",
+    "types-pyyaml>=6.0.12.20261206",
 ]
 
 [project.scripts]
 procurex = "procurex.cli.main:main"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint.per-file-ignores]
+# Preflight checks intentionally convert any failure into a FAIL CheckResult
+# rather than crashing the runner, so broad exception handling is the contract.
+"scripts/preflight/**" = ["BLE001"]
+# Resume watermark resolution from checkpoints is best-effort: any failure must
+# fall back to requiring an explicit --watermark instead of aborting the CLI.
+"src/procurex/cli/ingest_sam.py" = ["BLE001"]
+"src/procurex/cli/ingest_usaspending.py" = ["BLE001"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src"]
+ignore_missing_imports = true
 
 [build-system]
 requires = ["uv_build>=0.12.10,<0.13.0"]

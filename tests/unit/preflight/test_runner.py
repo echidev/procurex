@@ -45,9 +45,14 @@ def test_run_preflight_usaspending_target(monkeypatch):
         called.append("api")
         return CheckResult("usaspending.transaction_api", "PASS", "ok")
 
+    def fake_award_api():
+        called.append("award_api")
+        return CheckResult("usaspending.award_api", "PASS", "ok")
+
     monkeypatch.setattr(runner, "check_usaspending_config", fake_config)
     monkeypatch.setattr(runner, "check_usaspending_freshness", fake_freshness)
     monkeypatch.setattr(runner, "check_usaspending_transaction_api", fake_api)
+    monkeypatch.setattr(runner, "check_usaspending_award_api", fake_award_api)
 
     report = runner.run_preflight(target="usaspending")
     assert report["summary"]["ok"] is True
@@ -56,8 +61,9 @@ def test_run_preflight_usaspending_target(monkeypatch):
         "config.usaspending",
         "usaspending.freshness",
         "usaspending.transaction_api",
+        "usaspending.award_api",
     ]
-    assert called == ["config", "freshness", "api"]
+    assert called == ["config", "freshness", "api", "award_api"]
 
 
 def test_run_preflight_rejects_invalid_target():

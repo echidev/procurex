@@ -23,7 +23,7 @@ from typing import Any
 from procurex.config.loader import get_config
 from procurex.connectors.base import BaseConnector, ConnectorError, RawPage
 from procurex.connectors.http import request_with_retry
-from procurex.core._util import decode_json_object, utc_today
+from procurex.core._util import decode_json_object, parse_iso_date, utc_today
 from procurex.storage import s3 as s3_helper
 
 logger = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ DEFAULT_ENTITY = "transactions"
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_MAX_PAGES = 100
 DEFAULT_INCREMENTAL_OVERLAP_DAYS = 7
-DEFAULT_FIELDS = [
+TRANSACTION_FIELDS = [
     "Award ID",
     "Mod",
     "Action Date",
@@ -51,6 +51,28 @@ DEFAULT_FIELDS = [
     "internal_id",
     "generated_internal_id",
 ]
+# The spending_by_award endpoint rejects transaction-specific fields (e.g. ``Mod``,
+# ``Action Date``, ``Transaction Amount``) and requires award fields instead. The
+# default award_type_codes (A/B/C/D) are contracts, so contract-specific fields
+# such as ``Award Amount`` and ``Start Date`` are valid here.
+AWARD_FIELDS = [
+    "Award ID",
+    "Recipient Name",
+    "Recipient UEI",
+    "Awarding Agency",
+    "Awarding Sub Agency",
+    "Funding Agency",
+    "NAICS",
+    "PSC",
+    "Award Amount",
+    "Start Date",
+    "End Date",
+    "Last Modified Date",
+    "generated_internal_id",
+]
+# ``sort`` must reference a field present in the response for the selected entity.
+TRANSACTION_SORT = "Action Date"
+AWARD_SORT = "Award Amount"
 TIMEOUT = (5.0, 30.0)
 
 
@@ -280,20 +302,51 @@ class UsaSpendingConnector(BaseConnector):
         effective_filters = dict(filters or {})
         effective_page_size = page_size if page_size is not None else self.default_page_size
         effective_max_pages = max_pages if max_pages is not None else DEFAULT_MAX_PAGES
+        config = get_config()
+        max_window_days = int(getattr(self, "_max_window_days_override", None) or config.get_usaspending_max_window_days())
+        ws = parse_iso_date(str(window_start))
+        we = parse_iso_date(str(window_end))
+        if ws > we:
+            raise ConnectorError("window_start must be <= window_end")
+        if (we - ws).days > max_window_days:
+            raise ConnectorError(f"USAspending date window exceeds {max_window_days} days")
+
+        start_page = 1
+        prior_records_seen = 0
+        if checkpoint:
+            same_window = (
+                str(checkpoint.get("window_start")) == str(window_start)
+                and str(checkpoint.get("window_end")) == str(window_end)
+            )
+            cp_ncode = checkpoint.get("ncode")
+            cur_ncode = effective_filters.get("ncode") or effective_filters.get("naics_code")
+            same_ncode = (cp_ncode in (None, "")) == (cur_ncode in (None, "")) or str(cp_ncode) == str(cur_ncode)
+            same_mode = str(checkpoint.get("mode", "initial")) in {"initial", "incremental"}
+            if same_window and same_ncode and same_mode:
+                try:
+                    start_page = int(checkpoint.get("next_page", int(checkpoint.get("last_page", 0)) + 1))
+                except (TypeError, ValueError):
+                    start_page = 1
+                start_page = max(1, start_page)
+                try:
+                    prior_records_seen = int(checkpoint.get("records_seen", 0) or 0)
+                except (TypeError, ValueError):
+                    prior_records_seen = 0
 
         payload = self._build_payload(
             window_start=window_start,
             window_end=window_end,
             filters=effective_filters,
-            page=1,
+            page=start_page,
             page_size=effective_page_size,
         )
 
         all_pages: list[RawPage] = []
         total_records_from_api = 0
-        records_received = 0
+        records_received = prior_records_seen
+        last_page_seen = start_page - 1
 
-        for page_num in range(1, effective_max_pages + 1):
+        for page_num in range(start_page, effective_max_pages + 1):
             payload["page"] = page_num
 
             response = request_with_retry(
@@ -322,14 +375,17 @@ class UsaSpendingConnector(BaseConnector):
                 )
             )
             records_received += record_count
+            last_page_seen = page_num
 
             if total_records_from_api > 0 and records_received >= total_records_from_api:
                 break
             if record_count < effective_page_size:
                 break
 
+        last_page_seen = page_num if all_pages else start_page - 1
         final_checkpoint = {
-            "last_page": len(all_pages),
+            "last_page": last_page_seen,
+            "next_page": last_page_seen + 1,
             "records_seen": records_received,
             "window_start": window_start,
             "window_end": window_end,
@@ -357,15 +413,32 @@ class UsaSpendingConnector(BaseConnector):
         Returns:
             A ``tuple`` of ``(pages, final_checkpoint)``.
         """
-        today = utc_today().isoformat()
-        return self.extract_initial(
-            window_start=watermark,
-            window_end=today,
+        config = get_config()
+        overlap_days_override = getattr(self, "_overlap_days_override", None)
+        overlap_days = int(overlap_days_override) if overlap_days_override is not None else config.get_usaspending_incremental_overlap_days()
+        wm = parse_iso_date(str(watermark))
+        end = utc_today()
+        start = wm - timedelta(days=overlap_days)
+        max_window_days = int(getattr(self, "_max_window_days_override", None) or config.get_usaspending_max_window_days())
+        if (end - start).days > max_window_days:
+            start = end - timedelta(days=max_window_days)
+        pages, checkpoint_state = self.extract_initial(
+            window_start=start.isoformat(),
+            window_end=end.isoformat(),
             filters=filters,
             page_size=page_size,
             checkpoint=checkpoint,
             max_pages=max_pages,
         )
+        checkpoint_state = {
+            **checkpoint_state,
+            "mode": "incremental",
+            "watermark": str(watermark),
+            "effective_window_start": start.isoformat(),
+            "effective_window_end": end.isoformat(),
+            "overlap_days": overlap_days,
+        }
+        return pages, checkpoint_state
 
     def _build_payload(
         self,
@@ -393,11 +466,16 @@ class UsaSpendingConnector(BaseConnector):
         """
         # Base fields expected by USAspending API
         config = get_config()
-        date_type = str(filters.get("date_type") or config.usaspending.get("date_type") or "last_modified_date")
+        date_type = str(filters.get("date_type") or config.get_usaspending_date_type() or "last_modified_date")
         naics_codes_raw = filters.get("naics_codes")
+        if naics_codes_raw is None and ("ncode" in filters or "naics_code" in filters):
+            explicit = filters.get("ncode") if "ncode" in filters else filters.get("naics_code")
+            naics_codes_raw = explicit
         if naics_codes_raw is None:
-            default_naics = str(filters.get("naics_code") or "541512")
+            default_naics = str((config.usaspending.get("naics") if isinstance(config.usaspending, dict) else None) or config.get_sam_naics() or "541512")
             naics_codes = [default_naics]
+        elif naics_codes_raw == "":
+            naics_codes = []
         elif isinstance(naics_codes_raw, dict):
             # Contract shows require/exclude object, but live API v2 rejects it.
             # Normalize to the live-accepted array form.
@@ -412,22 +490,26 @@ class UsaSpendingConnector(BaseConnector):
         else:
             naics_codes = [str(v) for v in naics_codes_raw]
 
+        request_filters: dict[str, Any] = {
+            "award_type_codes": filters.get("award_type_codes", ["A", "B", "C", "D"]),
+            "time_period": [
+                {
+                    "start_date": window_start,
+                    "end_date": window_end,
+                    "date_type": date_type,
+                }
+            ],
+        }
+        if naics_codes:
+            request_filters["naics_codes"] = naics_codes
+
+        fields, sort_field = self._fields_and_sort()
         request_payload: dict[str, Any] = {
-            "filters": {
-                "award_type_codes": filters.get("award_type_codes", ["A", "B", "C", "D"]),
-                "naics_codes": naics_codes,
-                "time_period": [
-                    {
-                        "start_date": window_start,
-                        "end_date": window_end,
-                        "date_type": date_type,
-                    }
-                ],
-            },
-            "fields": list(DEFAULT_FIELDS),
+            "filters": request_filters,
+            "fields": fields,
             "page": page,
             "limit": page_size,
-            "sort": "Action Date",
+            "sort": sort_field,
             "order": "desc",
         }
 
@@ -435,3 +517,14 @@ class UsaSpendingConnector(BaseConnector):
             request_payload["filters"]["contract_type_codes"] = filters["contract_type_codes"]
 
         return request_payload
+
+    def _fields_and_sort(self) -> tuple[list[str], str]:
+        """Return endpoint-specific ``fields`` and ``sort`` for the selected entity.
+
+        The transaction and award search endpoints accept different field sets and
+        reject unknown fields with HTTP 400, so the payload must not share a single
+        field list across both endpoints.
+        """
+        if self.entity_name == "awards":
+            return list(AWARD_FIELDS), AWARD_SORT
+        return list(TRANSACTION_FIELDS), TRANSACTION_SORT

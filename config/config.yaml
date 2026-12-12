@@ -40,6 +40,7 @@ usaspending:
     - awards
   page_size: 100
   max_pages: 100
+  max_window_days: 365
   incremental_overlap_days: 7
   date_type: last_modified_date
   transaction_url: https://api.usaspending.gov/api/v2/search/spending_by_transaction/

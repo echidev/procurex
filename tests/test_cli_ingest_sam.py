@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from procurex.cli.ingest_sam import run_from_args, build_parser
+from procurex.cli.ingest_sam import build_parser, run_from_args
 
 
 def test_dry_run_does_not_require_api_key(monkeypatch):

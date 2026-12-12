@@ -49,6 +49,27 @@ def _build_ingest_command() -> str:
     return " ".join(parts)
 
 
+def _build_usaspending_ingest_command() -> str:
+    from procurex.config.loader import get_config
+
+    cfg = get_config()
+    parts = ["python3 -m procurex ingest usaspending"]
+    mode = cfg.get_ingest_mode()
+    if mode:
+        parts += ["--mode", mode]
+    window_start = cfg.get_ingest_window_start()
+    window_end = cfg.get_ingest_window_end()
+    if window_start and window_end:
+        parts += ["--window-start", window_start, "--window-end", window_end]
+    ncode = cfg.get_ingest_filters().get("ncode")
+    if ncode:
+        parts += ["--ncode", str(ncode)]
+    page_size = cfg.get_usaspending_page_size()
+    max_pages = cfg.get_usaspending_max_pages()
+    parts += ["--page-size", str(page_size), "--max-pages", str(max_pages)]
+    return " ".join(parts)
+
+
 def _print_text(report: dict) -> None:
     for item in report["results"]:
         print(f"[{item['status']}] {item['name']}: {item['message']}")
@@ -59,11 +80,12 @@ def _print_text(report: dict) -> None:
         f"ok={summary['ok']} pass={counts['PASS']} fail={counts['FAIL']} warn={counts['WARN']} skip={counts['SKIP']}"
     )
     if summary["ok"]:
-        if report["summary"]["target"] == "usaspending":
-            print("USAspending preflight OK. Ingest CLI untuk USAspending belum tersedia.")
-        else:
-            print("Ingat command untuk ingest:")
+        target = report["summary"]["target"]
+        print("Ingat command untuk ingest:")
+        if target in {"sam", "all"}:
             print(_build_ingest_command())
+        if target in {"usaspending", "all"}:
+            print(_build_usaspending_ingest_command())
 
 
 def main(argv: list[str] | None = None) -> int:

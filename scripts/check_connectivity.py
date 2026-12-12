@@ -18,7 +18,6 @@ if str(ROOT) not in sys.path:
 
 from scripts.preflight.main import main
 
-
 if __name__ == "__main__":
     # Legacy script name; default to full checks for compatibility.
     if len(sys.argv) == 1:

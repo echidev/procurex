@@ -4,10 +4,11 @@ import logging
 import sys
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from procurex.connectors.base import BaseConnector
+from procurex.core._util import parse_iso_date
 from procurex.core.hashing import stable_hash
 from procurex.core.redaction import redact_mapping
 from procurex.storage import checkpoints as checkpoint_store
@@ -101,6 +102,64 @@ def _validate_resume_manifest(manifest: Mapping[str, Any], *, fingerprint: str, 
     status = str(manifest.get("status"))
     if status not in {"running", "completed"}:
         raise ValueError(f"Manifest status not resumable: {status}")
+
+
+def split_window_into_batches(
+    window_start: str,
+    window_end: str,
+    *,
+    max_window_days: int,
+) -> list[dict[str, Any]]:
+    """Split an inclusive date window into API-safe batches."""
+    if max_window_days <= 0:
+        raise ValueError("max_window_days must be > 0")
+    start = parse_iso_date(window_start)
+    end = parse_iso_date(window_end)
+    if start > end:
+        raise ValueError("window_start must be <= window_end")
+
+    batches: list[dict[str, Any]] = []
+    cursor = start
+    batch_no = 1
+    while cursor <= end:
+        batch_end = min(cursor + timedelta(days=max_window_days), end)
+        batches.append(
+            {
+                "batch": batch_no,
+                "window_start": cursor.isoformat(),
+                "window_end": batch_end.isoformat(),
+                "inclusive_days": (batch_end - cursor).days + 1,
+            }
+        )
+        cursor = batch_end + timedelta(days=1)
+        batch_no += 1
+    return batches
+
+
+def build_batch_fingerprint(
+    *,
+    connector: BaseConnector,
+    mode: ExtractionMode,
+    window_start: str,
+    window_end: str,
+    watermark: str | None,
+    filters: Mapping[str, Any],
+    page_size: int,
+    max_pages: int | None,
+) -> str:
+    """Return deterministic fingerprint for one rolling batch."""
+    return _idempotency_key(
+        _build_canonical_request(
+            connector=connector,
+            mode=mode,
+            window_start=window_start,
+            window_end=window_end,
+            watermark=watermark,
+            filters=filters,
+            page_size=page_size,
+            max_pages=max_pages,
+        )
+    )
 
 
 def run_extract(
@@ -489,3 +548,116 @@ def run_extract(
             connector.entity_name,
         )
         raise
+
+
+def run_extract_rolling(
+    connector: BaseConnector,
+    *,
+    window_start: str,
+    window_end: str,
+    max_window_days: int,
+    filters: Mapping[str, Any] | None = None,
+    page_size: int | None = None,
+    max_pages: int | None = None,
+    force: bool = False,
+    write_manifest: bool = True,
+    run_id_prefix: str | None = None,
+) -> dict[str, Any]:
+    """Run initial extraction over a broad window as deterministic 365-day batches.
+
+    Each batch has its own manifest and idempotency fingerprint. Completed
+    batches are automatically skipped by run_extract unless force=True.
+    """
+    effective_filters = _normalize_filters(dict(filters or {}))
+    effective_page_size = int(page_size if page_size is not None else connector.default_page_size)
+    batches = split_window_into_batches(
+        window_start,
+        window_end,
+        max_window_days=max_window_days,
+    )
+
+    results: list[dict[str, Any]] = []
+    object_uris: list[str] = []
+    manifest_uris: list[str] = []
+    pages_succeeded = 0
+    records_received = 0
+    status = "completed"
+
+    for batch in batches:
+        fingerprint = build_batch_fingerprint(
+            connector=connector,
+            mode="initial",
+            window_start=str(batch["window_start"]),
+            window_end=str(batch["window_end"]),
+            watermark=None,
+            filters=effective_filters,
+            page_size=effective_page_size,
+            max_pages=max_pages,
+        )
+        prefix = run_id_prefix or connector.source_name
+        run_id = f"{prefix}-rolling-{batch['batch']:03d}-{fingerprint[:12]}"
+        _progress(
+            f"[RUN] rolling batch={batch['batch']}/{len(batches)} "
+            f"window={batch['window_start']}..{batch['window_end']} run_id={run_id}"
+        )
+        result = run_extract(
+            connector,
+            mode="initial",
+            window_start=str(batch["window_start"]),
+            window_end=str(batch["window_end"]),
+            filters=effective_filters,
+            page_size=effective_page_size,
+            max_pages=max_pages,
+            run_id=run_id,
+            force=force,
+            write_manifest=write_manifest,
+            resume=False,
+        )
+        batch_status = str(result.get("status") or "")
+        result_entry = {
+            "batch": batch["batch"],
+            "window_start": batch["window_start"],
+            "window_end": batch["window_end"],
+            "fingerprint": fingerprint,
+            "status": batch_status,
+            "run_id": result.get("run_id"),
+            "manifest_uri": result.get("manifest_uri"),
+            "object_uris": result.get("object_uris", []),
+            "pages_succeeded": result.get("pages_succeeded", 0),
+            "records_received": result.get("records_received", 0),
+        }
+        results.append(result_entry)
+        object_uris.extend(str(uri) for uri in result.get("object_uris", []))
+        if result.get("manifest_uri"):
+            manifest_uris.append(str(result.get("manifest_uri")))
+        pages_succeeded += int(result.get("pages_succeeded", 0) or 0)
+        records_received += int(result.get("records_received", 0) or 0)
+
+        if batch_status == "quota_limited":
+            status = "quota_limited"
+            _progress(f"[STOP] rolling quota_limited batch={batch['batch']}")
+            break
+        if batch_status not in {"completed", "skipped_duplicate"}:
+            status = "partial"
+            break
+
+    return {
+        "status": status,
+        "source": connector.source_name,
+        "entity": connector.entity_name,
+        "mode": "initial",
+        "rolling": True,
+        "window_start": window_start,
+        "window_end": window_end,
+        "max_window_days": max_window_days,
+        "filters": effective_filters,
+        "page_size": effective_page_size,
+        "max_pages": max_pages,
+        "batches_total": len(batches),
+        "batches_executed": len(results),
+        "batches": results,
+        "object_uris": object_uris,
+        "manifest_uris": manifest_uris,
+        "pages_succeeded": pages_succeeded,
+        "records_received": records_received,
+    }

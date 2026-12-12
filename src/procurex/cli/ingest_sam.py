@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
-from typing import Any
+from typing import Any, cast
 
 from procurex.config.loader import get_config
 from procurex.connectors.sam import SamConnector
-from procurex.pipelines.ingest import run_extract
+from procurex.pipelines.ingest import (
+    ExtractionMode,
+    run_extract,
+    run_extract_rolling,
+    split_window_into_batches,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,6 +31,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--daily-budget", type=int, default=None)
     parser.add_argument("--request-delay", type=float, default=None)
     parser.add_argument("--run-id", default=None)
+    parser.add_argument("--rolling", action="store_true", help="Split a broad initial window into API-safe batches (<= max window days)")
+    parser.add_argument("--max-window-days", type=int, default=None, help="Max days per rolling batch (default from config)")
+    parser.add_argument("--no-ncode", action="store_true", help="Do not apply NAICS filter")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--no-manifest", action="store_true")
@@ -32,20 +43,30 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     cfg = get_config()
-    mode = args.mode or cfg.get_ingest_mode()
+    mode = cast(ExtractionMode, args.mode or cfg.get_ingest_mode())
     window_start = args.window_start or cfg.get_ingest_window_start()
     window_end = args.window_end or cfg.get_ingest_window_end()
     watermark = args.watermark
-    ncode = args.ncode or cfg.get_sam_naics()
+    if getattr(args, "no_ncode", False):
+        ncode = None
+    elif args.ncode is not None:
+        ncode = args.ncode if str(args.ncode).strip() != "" else None
+    else:
+        ncode = cfg.get_sam_naics()
     filters = dict(cfg.get_ingest_filters())
     if ncode:
         filters["ncode"] = ncode
+    else:
+        filters.pop("ncode", None)
     page_size = args.page_size or cfg.get_sam_page_size()
     max_pages = args.max_pages or cfg.get_sam_max_pages()
     max_requests = args.max_requests or cfg.get_sam_max_requests_per_run()
     daily_budget = args.daily_budget or cfg.get_sam_daily_request_budget()
     request_delay = args.request_delay if args.request_delay is not None else cfg.get_sam_request_delay_seconds()
     max_retry_wait = cfg.get_sam_max_retry_wait_seconds()
+    max_window_days = int(args.max_window_days) if getattr(args, "max_window_days", None) is not None else cfg.get_sam_max_window_days()
+    if getattr(args, "rolling", False) and mode != "initial":
+        raise ValueError("--rolling is supported for --mode initial only")
 
     # For incremental resume, allow watermark to be omitted and resolved from checkpoint.
     if mode == "incremental" and not watermark and args.resume:
@@ -56,7 +77,7 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
             if isinstance(cp, dict):
                 watermark = cp.get("watermark") or cp.get("window_end") or cp.get("effective_window_end")
         except Exception:
-            pass
+            logger.debug("Could not resolve watermark from checkpoint", exc_info=True)
 
     if args.dry_run:
         # Validate config-derived values without making network/S3 calls.
@@ -98,11 +119,20 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
             max_pages=max_pages,
         )
         fingerprint = _idempotency_key(canonical_request)
+        rolling_batches = None
+        if getattr(args, "rolling", False) and mode == "initial":
+            rolling_batches = split_window_into_batches(
+                str(window_start), str(window_end), max_window_days=max_window_days
+            )
         return {
             "status": "dry_run",
             "source": "sam_gov",
             "entity": "opportunities",
             "mode": mode,
+            "rolling": bool(getattr(args, "rolling", False)),
+            "max_window_days": max_window_days,
+            "batches": rolling_batches,
+            "batch_count": len(rolling_batches) if rolling_batches else 1,
             "window_start": window_start,
             "window_end": window_end,
             "watermark": watermark,
@@ -134,6 +164,21 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     connector._daily_budget_override = daily_budget  # type: ignore[attr-defined]
     connector._request_delay_override = request_delay  # type: ignore[attr-defined]
     connector._max_retry_wait_override = max_retry_wait  # type: ignore[attr-defined]
+    if getattr(args, "rolling", False):
+        if bool(args.resume):
+            raise ValueError("--resume is not supported with --rolling; rerun rolling to skip completed batches")
+        return run_extract_rolling(
+            connector,
+            window_start=str(window_start),
+            window_end=str(window_end),
+            max_window_days=max_window_days,
+            filters=filters,
+            page_size=page_size,
+            max_pages=max_pages,
+            force=bool(args.force),
+            write_manifest=not bool(args.no_manifest),
+            run_id_prefix=args.run_id,
+        )
     return run_extract(
         connector,
         mode=mode,

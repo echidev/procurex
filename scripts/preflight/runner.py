@@ -9,6 +9,7 @@ from scripts.preflight.checks.env import check_aws_env, check_sam_env
 from scripts.preflight.checks.s3_bucket import check_s3_bucket
 from scripts.preflight.checks.sam_api import check_sam_api
 from scripts.preflight.checks.usaspending_api import (
+    check_usaspending_award_api,
     check_usaspending_config,
     check_usaspending_freshness,
     check_usaspending_transaction_api,
@@ -45,6 +46,7 @@ def _usaspending_steps() -> list[tuple[str, Callable[..., CheckResult]]]:
         ("config.usaspending", check_usaspending_config),
         ("usaspending.freshness", check_usaspending_freshness),
         ("usaspending.transaction_api", check_usaspending_transaction_api),
+        ("usaspending.award_api", check_usaspending_award_api),
     ]
 
 

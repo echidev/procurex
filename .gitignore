@@ -49,3 +49,13 @@ secrets.*
 *.log
 *.sqlite
 *.db
+
+# Unwired config documents (see PROCUREX_CONFIG_STATUS header)
+config/arch.yaml
+config/cost.yaml
+config/data_profile.yaml
+config/prd.yaml
+config/source_research.yaml
+
+# Design documents
+docs/

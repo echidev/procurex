@@ -58,6 +58,27 @@ def _parse_retry_after(value: str | None) -> float | None:
 
 
 
+def _response_error_detail(response: requests.Response, limit: int = 500) -> str:
+    """Return a short, human-readable snippet of an error response body.
+
+    Prefers common JSON error fields so validation failures (for example an HTTP
+    400 from the USAspending search endpoints) surface actionable details instead
+    of only the status code. The snippet is truncated. API error responses do not
+    echo credentials, and this helper must not be used to inspect secret payloads.
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        text = getattr(response, "text", "") or ""
+        return text.strip()[:limit]
+    if isinstance(payload, dict):
+        for key in ("message", "detail", "error", "errors"):
+            value = payload.get(key)
+            if value:
+                return str(value)[:limit]
+    return str(payload)[:limit]
+
+
 def request_with_retry(
     method: str,
     url: str,
@@ -153,7 +174,9 @@ def request_with_retry(
 
         # any other non-2xx status is treated as an error
         if response.status_code >= 400:
-            raise ConnectorError(f"HTTP {response.status_code} returned by {url}")
+            detail = _response_error_detail(response)
+            suffix = f": {detail}" if detail else ""
+            raise ConnectorError(f"HTTP {response.status_code} returned by {url}{suffix}")
 
         return response
 
