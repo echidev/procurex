@@ -84,12 +84,18 @@ def _build_sam_params(
 
 
 def _validate_window(window_start: str, window_end: str, *, max_days: int) -> tuple[date, date]:
+    """Validate an inclusive posting-date window against the SAM one-year limit.
+
+    SAM.gov counts the ``postedFrom``/``postedTo`` span inclusively and rejects
+    ranges spanning more than one year, so the check uses
+    ``(end - start).days + 1`` rather than the raw difference.
+    """
     start = parse_iso_date(window_start)
     end = parse_iso_date(window_end)
     if start > end:
         raise ConnectorError("window_start must be <= window_end")
-    window_days = (end - start).days
-    if window_days > max_days:
+    inclusive_days = (end - start).days + 1
+    if inclusive_days > max_days:
         raise ConnectorError(f"SAM date window exceeds {max_days} days")
     return start, end
 

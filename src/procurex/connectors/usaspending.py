@@ -16,6 +16,8 @@ in :mod:`procurex.pipelines.ingest`.
 from __future__ import annotations
 
 import logging
+import re
+import time
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
@@ -112,6 +114,96 @@ class UsaSpendingConnector(BaseConnector):
         # since it has no auth.  We read page_size and max_pages from config.
         _page_size = config.get_usaspending_page_size()
         self.default_page_size = _page_size if _page_size > 0 else DEFAULT_PAGE_SIZE
+
+        # Resilience controls. Overrides are set by the CLI so tests and callers
+        # can tune behaviour without mutating the cached application config.
+        self._request_delay_override: float | None = None
+        self._circuit_breaker_5xx_limit_override: int | None = None
+        self._circuit_breaker_cooldown_override: float | None = None
+        self._consecutive_5xx = 0
+
+    def _request_delay_seconds(self) -> float:
+        """Return the effective inter-request delay in seconds."""
+        if self._request_delay_override is not None:
+            return float(self._request_delay_override)
+        return get_config().get_usaspending_request_delay_seconds()
+
+    def _circuit_breaker_limit(self) -> int:
+        """Return the effective consecutive-5xx threshold."""
+        if self._circuit_breaker_5xx_limit_override is not None:
+            return int(self._circuit_breaker_5xx_limit_override)
+        return get_config().get_usaspending_circuit_breaker_5xx_limit()
+
+    def _circuit_breaker_cooldown(self) -> float:
+        """Return the effective cooldown after the circuit breaker trips."""
+        if self._circuit_breaker_cooldown_override is not None:
+            return float(self._circuit_breaker_cooldown_override)
+        return get_config().get_usaspending_circuit_breaker_cooldown_seconds()
+
+    @staticmethod
+    def _is_5xx_error(error: ConnectorError) -> bool:
+        """Return whether an exhausted-retry error originated from a 5xx status."""
+        match = re.search(r"last_status=(\d{3})", str(error))
+        return bool(match and 500 <= int(match.group(1)) < 600)
+
+    def _reset_extraction_error_streak(self) -> None:
+        """Reset the consecutive-5xx counter after a successful page fetch."""
+        self._consecutive_5xx = 0
+
+    def _post_page(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST one page, recovering from sustained upstream 5xx responses.
+
+        ``request_with_retry`` already retries transient 5xx up to its own
+        bounded limit. When those retries are exhausted because the upstream is
+        genuinely unhealthy, this method records the failure and, once the
+        consecutive-failure threshold is reached, pauses for the configured
+        cooldown before retrying the same page. This converts a hard batch
+        failure (the cause of the observed 2025-2026 HTTP 503 runs) into a
+        throttled, bounded recovery attempt.
+
+        Args:
+            payload: The USAspending search payload for the current page.
+
+        Returns:
+            The parsed JSON response dict.
+
+        Raises:
+            ConnectorError: When the failure is not a retryable 5xx, or when the
+                bounded number of page-level recovery attempts is exhausted.
+        """
+        max_attempts = max(1, self._circuit_breaker_limit())
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = request_with_retry(
+                    "POST",
+                    self._endpoint,
+                    json=payload,
+                    timeout=TIMEOUT,
+                )
+            except ConnectorError as exc:
+                if not self._is_5xx_error(exc):
+                    raise
+                self._consecutive_5xx += 1
+                if self._consecutive_5xx >= self._circuit_breaker_limit():
+                    cooldown = self._circuit_breaker_cooldown()
+                    logger.warning(
+                        "USAspending circuit breaker tripped after %d consecutive 5xx "
+                        "responses; cooling down %.1fs before retrying page",
+                        self._consecutive_5xx,
+                        cooldown,
+                    )
+                    if cooldown > 0:
+                        time.sleep(cooldown)
+                    self._consecutive_5xx = 0
+                if attempt >= max_attempts:
+                    raise
+                delay = self._request_delay_seconds()
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            self._reset_extraction_error_streak()
+            return decode_json_object(response, "USAspending")
+        raise ConnectorError("USAspending page recovery attempts exhausted")
 
     @property
     def _endpoint(self) -> str:
@@ -349,16 +441,16 @@ class UsaSpendingConnector(BaseConnector):
         stop_reason: str | None = None
         last_has_next: bool | None = None
         page_num = start_page - 1
+        request_delay = self._request_delay_seconds()
         for page_num in range(start_page, effective_max_pages + 1):
             payload["page"] = page_num
 
-            response = request_with_retry(
-                "POST",
-                self._endpoint,
-                json=payload,
-                timeout=TIMEOUT,
-            )
-            data = decode_json_object(response, "USAspending")
+            # Throttle between requests: heavy multi-page transaction queries have
+            # triggered upstream HTTP 503 when issued back-to-back.
+            if request_delay > 0 and page_num > start_page:
+                time.sleep(request_delay)
+
+            data = self._post_page(payload)
 
             page_metadata = data.get("page_metadata", {})
             total_from_meta = page_metadata.get("total", 0)

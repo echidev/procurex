@@ -189,6 +189,55 @@ class AppConfig:
     def get_usaspending_max_pages(self) -> int:
         return int(self.usaspending.get("max_pages", 100))
 
+    def get_usaspending_request_delay_seconds(self) -> float:
+        """Return the pause applied between consecutive USAspending page requests.
+
+        Rate-limits pagination to avoid overloading the upstream API, which has
+        returned HTTP 503 under unthrottled bursts of heavy 365-day queries.
+
+        Returns:
+            Non-negative delay in seconds. Defaults to ``1.0``.
+
+        Raises:
+            ConfigError: If the configured value is negative.
+        """
+        value = float(self.usaspending.get("request_delay_seconds", 1.0))
+        if value < 0:
+            raise ConfigError("config.yaml: usaspending.request_delay_seconds must be >= 0")
+        return value
+
+    def get_usaspending_circuit_breaker_5xx_limit(self) -> int:
+        """Return the consecutive 5xx threshold that trips the circuit breaker.
+
+        After this many consecutive exhausted 5xx responses the extractor pauses
+        for :meth:`get_usaspending_circuit_breaker_cooldown_seconds` before
+        issuing further requests.
+
+        Returns:
+            A positive integer. Defaults to ``5``.
+
+        Raises:
+            ConfigError: If the configured value is not positive.
+        """
+        value = int(self.usaspending.get("circuit_breaker_5xx_limit", 5))
+        if value <= 0:
+            raise ConfigError("config.yaml: usaspending.circuit_breaker_5xx_limit must be > 0")
+        return value
+
+    def get_usaspending_circuit_breaker_cooldown_seconds(self) -> float:
+        """Return the cooldown applied after the 5xx circuit breaker trips.
+
+        Returns:
+            A positive cooldown duration in seconds. Defaults to ``60.0``.
+
+        Raises:
+            ConfigError: If the configured value is not positive.
+        """
+        value = float(self.usaspending.get("circuit_breaker_cooldown_seconds", 60.0))
+        if value <= 0:
+            raise ConfigError("config.yaml: usaspending.circuit_breaker_cooldown_seconds must be > 0")
+        return value
+
     def get_usaspending_incremental_overlap_days(self) -> int:
         return int(self.usaspending.get("incremental_overlap_days", 7))
 

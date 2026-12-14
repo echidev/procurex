@@ -40,6 +40,31 @@ def test_split_rejects_invalid_date():
         split_window_into_batches("2025-13-01", "2025-12-31", max_window_days=90)
 
 
+def test_split_batches_never_exceed_inclusive_limit():
+    """Every batch must stay within max_window_days inclusive calendar days.
+
+    Regression: batches were previously formed with ``cursor + max_window_days``,
+    producing one extra day (e.g. 366 inclusive days for a 365-day limit), which
+    SAM.gov rejects with HTTP 400.
+    """
+    batches = split_window_into_batches("2019-01-01", "2026-12-31", max_window_days=365)
+    assert batches[0]["window_start"] == "2019-01-01"
+    assert batches[-1]["window_end"] == "2026-12-31"
+    for batch in batches:
+        assert batch["inclusive_days"] <= 365
+    for previous, current in pairwise(batches):
+        assert current["window_start"] == _next_day(previous["window_end"])
+
+
+def test_split_batches_pass_sam_inclusive_validation():
+    """Batches produced for SAM must satisfy its inclusive one-year validation."""
+    from procurex.connectors.sam import _validate_window
+
+    batches = split_window_into_batches("2019-01-01", "2026-12-31", max_window_days=365)
+    for batch in batches:
+        _validate_window(batch["window_start"], batch["window_end"], max_days=365)
+
+
 def _next_day(value: str) -> str:
     from datetime import date, timedelta
 

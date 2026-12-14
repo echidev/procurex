@@ -110,7 +110,28 @@ def split_window_into_batches(
     *,
     max_window_days: int,
 ) -> list[dict[str, Any]]:
-    """Split an inclusive date window into API-safe batches."""
+    """Split an inclusive date window into API-safe batches.
+
+    ``max_window_days`` is the maximum number of calendar days a batch may
+    contain, counting both endpoints. SAM.gov rejects a ``postedFrom``/
+    ``postedTo`` pair whose inclusive span exceeds one year, so batches are
+    formed with at most ``max_window_days`` inclusive days.
+
+    Args:
+        window_start: ISO-format start date (``YYYY-MM-DD``), inclusive.
+        window_end: ISO-format end date (``YYYY-MM-DD``), inclusive.
+        max_window_days: Maximum inclusive days per batch; must be positive.
+
+    Returns:
+        A list of batch dicts with ``batch``, ``window_start``,
+        ``window_end`` and ``inclusive_days`` keys. Batches are contiguous and
+        cover the whole input window without gaps or overlaps.
+
+    Raises:
+        ValueError: If ``max_window_days`` is not positive or the window is
+            inverted.
+        ConnectorError: If either date is invalid.
+    """
     if max_window_days <= 0:
         raise ValueError("max_window_days must be > 0")
     start = parse_iso_date(window_start)
@@ -122,7 +143,7 @@ def split_window_into_batches(
     cursor = start
     batch_no = 1
     while cursor <= end:
-        batch_end = min(cursor + timedelta(days=max_window_days), end)
+        batch_end = min(cursor + timedelta(days=max_window_days - 1), end)
         batches.append(
             {
                 "batch": batch_no,

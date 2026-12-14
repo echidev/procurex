@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 import time
 from typing import Any, cast
 
@@ -97,12 +98,30 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     page_size = args.page_size or cfg.get_usaspending_page_size()
     max_pages = args.max_pages or cfg.get_usaspending_max_pages()
     max_window_days = int(args.max_window_days) if args.max_window_days is not None else cfg.get_usaspending_max_window_days()
+    request_delay = cfg.get_usaspending_request_delay_seconds()
     force = bool(args.force)
     write_manifest = not bool(args.no_manifest)
     rolling = bool(getattr(args, "rolling", False))
 
     if rolling and mode != "initial":
         raise ValueError("--rolling is supported for --mode initial only")
+
+    # Warn if the requested window exceeds the recommended max_window_days;
+    # the --rolling flag splits large windows into API-safe batches.
+    if mode == "initial" and window_start and window_end:
+        from procurex.core._util import parse_iso_date
+
+        start = parse_iso_date(str(window_start))
+        end = parse_iso_date(str(window_end))
+        window_days = (end - start).days
+        recommended = cfg.get_usaspending_max_window_days()
+        if window_days > recommended:
+            print(
+                f"[WARN] window spans {window_days} days (>{recommended} days "
+                f"recommended); --rolling will split it into safer batches.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     if args.dry_run:
         if mode == "initial" and (not window_start or not window_end):
@@ -152,6 +171,9 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     connector = UsaSpendingConnector(entity=entity)
     connector._max_pages_override = max_pages  # type: ignore[attr-defined]
     connector._max_window_days_override = max_window_days  # type: ignore[attr-defined]
+    connector._request_delay_override = request_delay  # type: ignore[attr-defined]
+    connector._circuit_breaker_5xx_limit_override = cfg.get_usaspending_circuit_breaker_5xx_limit()  # type: ignore[attr-defined]
+    connector._circuit_breaker_cooldown_override = cfg.get_usaspending_circuit_breaker_cooldown_seconds()  # type: ignore[attr-defined]
 
     if args.bulk_mode:
         # Bulk download path (no API pagination; submits job, polls, downloads zip to S3)

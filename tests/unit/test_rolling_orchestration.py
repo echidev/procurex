@@ -99,7 +99,7 @@ def test_rolling_aggregates_pages_and_records(mock_run_extract):
         DummyConnector(),  # type: ignore[arg-type]
         window_start="2025-01-01",
         window_end="2025-12-31",
-        max_window_days=182,
+        max_window_days=183,
         write_manifest=False,
     )
     assert result["pages_succeeded"] == 7
@@ -118,7 +118,7 @@ def test_rolling_stops_on_quota_limited(mock_run_extract, captured_calls):
         DummyConnector(),  # type: ignore[arg-type]
         window_start="2025-01-01",
         window_end="2025-12-31",
-        max_window_days=182,
+        max_window_days=183,
         write_manifest=False,
     )
     assert result["status"] == "quota_limited"
@@ -134,7 +134,7 @@ def test_rolling_skips_duplicate_and_continues(mock_run_extract):
         DummyConnector(),  # type: ignore[arg-type]
         window_start="2025-01-01",
         window_end="2025-12-31",
-        max_window_days=182,
+        max_window_days=183,
         write_manifest=False,
     )
     assert result["status"] == "completed"
@@ -151,7 +151,7 @@ def test_rolling_partial_on_unexpected_status(mock_run_extract, captured_calls):
         DummyConnector(),  # type: ignore[arg-type]
         window_start="2025-01-01",
         window_end="2025-12-31",
-        max_window_days=182,
+        max_window_days=183,
         write_manifest=False,
     )
     assert result["status"] == "partial"
@@ -179,7 +179,7 @@ def test_rolling_run_id_uses_prefix_and_batch_number(mock_run_extract, captured_
         DummyConnector(),  # type: ignore[arg-type]
         window_start="2025-01-01",
         window_end="2025-12-31",
-        max_window_days=182,
+        max_window_days=183,
         run_id_prefix="custom",
         write_manifest=False,
     )
