@@ -56,6 +56,16 @@ def build_parser() -> argparse.ArgumentParser:
     usaspending.add_argument("--dry-run", action="store_true")
     usaspending.add_argument("--rolling", action="store_true", help="Split a broad initial window into batches <= max window days")
     usaspending.add_argument("--max-window-days", type=int, default=None, help="Max days per rolling batch (default from config)")
+    usaspending.add_argument("--bulk-mode", choices=["status", "download"], default=None,
+                        help="Bulk download mode: check status only, or download zip after completion.")
+    usaspending.add_argument("--bulk-wait-seconds", type=int, default=30,
+                        help="Polling interval in seconds.")
+    usaspending.add_argument("--bulk-max-wait", type=int, default=86400,
+                        help="Max wait seconds for job completion (default 24h).")
+    usaspending.add_argument("--bulk-resume", action="store_true",
+                        help="Resume a previously submitted bulk job (use with --bulk-job-id).")
+    usaspending.add_argument("--bulk-job-id", type=str, default=None,
+                        help="Job ID to resume (requires --bulk-resume).")
 
     return parser
 

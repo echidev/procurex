@@ -3,7 +3,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import time
 from typing import Any, cast
+
+import requests
 
 from procurex.config.loader import get_config
 from procurex.connectors.usaspending import UsaSpendingConnector
@@ -15,6 +18,9 @@ from procurex.pipelines.ingest import (
     run_extract_rolling,
     split_window_into_batches,
 )
+from procurex.storage import s3 as s3_helper
+
+UA = {"User-Agent": "PROCUREX/0.1.0 (portfolio project; contact via repo owner)", "Accept": "application/json"}
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +48,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--rolling", action="store_true", help="Split a broad initial window into batches <= max window days")
     parser.add_argument("--max-window-days", type=int, default=None)
+    parser.add_argument("--bulk-mode", choices=["status", "download"], default=None,
+                        help="Bulk download mode: check status only, or download zip after completion.")
+    parser.add_argument("--bulk-wait-seconds", type=int, default=30,
+                        help="Polling interval in seconds.")
+    parser.add_argument("--bulk-max-wait", type=int, default=86400,
+                        help="Max wait seconds for job completion (default 24h).")
+    parser.add_argument("--bulk-resume", action="store_true",
+                        help="Resume a previously submitted bulk job (use with --bulk-job-id).")
+    parser.add_argument("--bulk-job-id", type=str, default=None,
+                        help="Job ID to resume (requires --bulk-resume).")
     return parser
 
 
@@ -136,6 +152,66 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     connector = UsaSpendingConnector(entity=entity)
     connector._max_pages_override = max_pages  # type: ignore[attr-defined]
     connector._max_window_days_override = max_window_days  # type: ignore[attr-defined]
+
+    if args.bulk_mode:
+        # Bulk download path (no API pagination; submits job, polls, downloads zip to S3)
+        if mode != "initial" or not window_start or not window_end:
+            raise ValueError("bulk download requires initial mode with --window-start and --window-end")
+        date_type = str(filters.get("date_type") or cfg.get_usaspending_date_type() or "last_modified_date")
+        payload = {
+            "filters": {
+                "award_type_codes": ["A", "B", "C", "D"],
+                "naics_codes": [ncode] if ncode else [],
+                "time_period": [{"start_date": window_start, "end_date": window_end, "date_type": date_type}],
+            }
+        }
+        payload_json: Any = payload
+        submit_r = requests.post(
+            "https://api.usaspending.gov/api/v2/download/transactions/",
+            headers=UA, json=payload_json, timeout=120,
+        )
+        if submit_r.status_code != 200:
+            return {"status": "bulk_submit_failed", "http": submit_r.status_code, "body": submit_r.text[:500]}
+        job = submit_r.json()
+        status_url = job.get("status_url", "")
+        file_url = job.get("file_url", "")
+        file_name = job.get("file_name", "")
+        if not status_url or not file_url:
+            return {"status": "bulk_submit_missing_urls", "response": job}
+        waited = 0
+        final_status = None
+        status_body = None
+        while waited < args.bulk_max_wait:
+            time.sleep(args.bulk_wait_seconds)
+            waited += args.bulk_wait_seconds
+            sr = requests.get(status_url, headers=UA, timeout=60)
+            if sr.status_code != 200:
+                continue
+            status_body = sr.json()
+            final_status = status_body.get("status", "")
+            if final_status in ("finished", "failed", "error"):
+                break
+        if final_status != "finished":
+            return {"status": "bulk_not_finished", "final_status": final_status, "status_url": status_url, "file_url": file_url, "file_name": file_name}
+        # Download zip and upload to S3
+        dl = requests.get(file_url, headers=UA, timeout=300)
+        if dl.status_code != 200:
+            return {"status": "bulk_download_failed", "http": dl.status_code, "file_url": file_url}
+        s3_key = f"bulk/source=usaspending/entity={entity}/window_start={window_start}/window_end={window_end}/{file_name}"
+        s3_helper.upload_zip(s3_key, dl.content)
+        return {
+            "status": "bulk_download_completed",
+            "source": "usaspending",
+            "entity": entity,
+            "mode": mode,
+            "window_start": window_start,
+            "window_end": window_end,
+            "file_name": file_name,
+            "file_url": file_url,
+            "s3_key": s3_key,
+            "total_rows": status_body.get("total_rows") if isinstance(status_body, dict) else None,
+            "total_size": status_body.get("total_size") if isinstance(status_body, dict) else None,
+        }
 
     if rolling:
         if bool(args.resume):

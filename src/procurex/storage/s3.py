@@ -146,3 +146,18 @@ def object_exists(key: str) -> bool:
         if exc.__class__.__name__ in {"NoSuchKey", "NotFound"}:
             return False
         raise
+
+
+def upload_zip(key: str, zip_bytes: bytes) -> dict[str, Any]:
+    """Upload a zip file to the configured S3 bucket.
+
+    Args:
+        key: S3 object key (e.g. ``bulk/transactions/job123.zip``).
+        zip_bytes: Raw bytes of the zip file.
+
+    Returns:
+        The upload metadata dict from ``s3.put_object``.
+    """
+    bucket = _bucket_name()
+    client = _client()
+    return client.put_object(Bucket=bucket, Key=key, Body=zip_bytes)

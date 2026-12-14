@@ -1,0 +1,49 @@
+# PROCUREX Databricks workflow resources.
+#
+# Databricks Asset Bundle resource file included by ../databricks.yml.
+# Paths below are relative to this file.
+
+resources:
+  jobs:
+    procurex_lakehouse:
+      name: procurex-lakehouse
+      description: Bronze → silver → gold pipeline for PROCUREX procurement data.
+      timeout: "4h"
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 0 2 * * ?"
+        timezone_id: UTC
+        pause_status: PAUSED
+      tasks:
+        - task_key: bronze_ingest
+          description: Land raw JSON pages from S3 into the bronze schema.
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../notebooks/bronze_ingest.py
+            source: WORKSPACE
+          timeout: "1h"
+          max_retries: 1
+        - task_key: silver_ingest
+          description: Normalize bronze records into the silver schema.
+          depends_on:
+            - task_key: bronze_ingest
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../notebooks/silver_ingest.py
+            source: WORKSPACE
+          timeout: "1h"
+          max_retries: 1
+        - task_key: gold_ingest
+          description: Build curated analytical products in the gold schema.
+          depends_on:
+            - task_key: silver_ingest
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../notebooks/gold_ingest.py
+            source: WORKSPACE
+          timeout: "1h"
+          max_retries: 1
+      environments:
+        - environment_key: serverless
+          spec:
+            client: "2"
