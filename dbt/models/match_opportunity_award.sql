@@ -1,9 +1,9 @@
-{{--
+{#
 model: match_opportunity_award
 description: Golden bridge table for opportunity-award relationships.
 depends: [silver.procurement_opportunity_award_match]
 materialized: table
---}}
+#}
 with parsed as (
     select
         notice_id,
