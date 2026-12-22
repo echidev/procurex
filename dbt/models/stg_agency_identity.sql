@@ -1,22 +1,15 @@
 {#
 model: stg_agency_identity
 description: Parsed agency identity from transactions and awards.
-depends: [bronze.agency_identity]
-materialized: incremental
+depends: [silver.contract_transaction]
+materialized: table
 unique_key: agency_key
 #}
-with parsed as (
-    select
-        agency_key,
-        canonical_name,
-        source_agency_name,
-        source_systems,
-        resolution_status
-    from {{ ref('bronze.agency_identity') }}
-)
-select *
-from parsed
+select distinct
+    agency_key,
+    upper(trim(coalesce(awarding_agency, ''))) as canonical_name,
+    awarding_agency as source_agency_name,
+    array('usaspending') as source_systems,
+    case when agency_key is not null then 'resolved' else 'unresolved' end as resolution_status
+from {{ ref('contract_transaction') }}
 where agency_key is not null
-{% if is_incremental() %}
-where ingest_date > (select max(ingest_date) from {{ this }})
-{% endif %}

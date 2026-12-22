@@ -28,7 +28,7 @@ with parsed as (
         source,
         ingest_date,
         object_uri
-    from {{ ref('bronze_sam_opportunity_observation') }}
+    from {{ source('bronze', 'sam_opportunity_observation') }}
 )
 select *
 from parsed

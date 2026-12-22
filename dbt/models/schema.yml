@@ -60,4 +60,7 @@ models:
         tests:
           - not_null
       - name: match_method
-        accepted_values: [exact, candidate, conflict, unmatched, not_applicable]
+        tests:
+          - accepted_values:
+              arguments:
+                values: [exact, candidate, conflict, unmatched, not_applicable]
