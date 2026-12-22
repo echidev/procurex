@@ -1,0 +1,213 @@
+version: 2
+
+models:
+  - name: fact_opportunity_snapshot
+    description: >
+      Gold fact - current SAM opportunity snapshot, one row per notice_id.
+      Exposes canonicalized business fields only; agency attributes resolve via dim_agency.
+    columns:
+      - name: notice_id
+        tests: [not_null, unique]
+      - name: observed_at
+        tests: [not_null]
+      - name: solicitation_number
+      - name: title
+      - name: notice_type
+      - name: base_type
+      - name: posted_date
+      - name: publish_date
+      - name: response_deadline
+      - name: archive_date
+      - name: is_active
+      - name: naics_code
+      - name: psc_code
+      - name: award_number
+      - name: award_date
+      - name: award_amount
+        description: SAM-reported award amount; not a USAspending transaction action amount.
+      - name: awardee_name
+      - name: awardee_city
+      - name: awardee_city_code
+      - name: awardee_state
+      - name: awardee_state_code
+      - name: awardee_country
+      - name: awardee_country_code
+      - name: awardee_zip5
+      - name: awardee_zip4
+      - name: agency_key
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_agency')
+                field: agency_key
+              config:
+                where: "agency_key is not null"
+
+  - name: fact_contract_transaction
+    description: >
+      Gold fact - USAspending transaction event, one row per
+      transaction_fingerprint. transaction_amount is the source transaction
+      action amount, not an award total or outlay.
+    columns:
+      - name: transaction_fingerprint
+        tests: [not_null, unique]
+      - name: generated_internal_id
+        tests: [not_null]
+      - name: award_id
+        tests: [not_null]
+      - name: modification_number
+      - name: action_date
+      - name: transaction_amount
+        description: USAspending transaction action amount; not award total/outlay.
+      - name: supplier_key
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_supplier')
+                field: supplier_key
+              config:
+                where: "supplier_key is not null"
+      - name: agency_key
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_agency')
+                field: agency_key
+              config:
+                where: "agency_key is not null"
+      - name: naics_code
+      - name: naics_description
+      - name: psc_code
+      - name: psc_description
+
+  - name: dim_supplier
+    description: Gold supplier dimension, one row per supplier_key.
+    columns:
+      - name: supplier_key
+        tests: [not_null, unique]
+      - name: supplier_name
+      - name: supplier_uei
+        description: UEI for resolved suppliers; null when unresolved_name.
+      - name: resolution_status
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['resolved_uei', 'unresolved_name']
+
+  - name: dim_agency
+    description: Gold agency dimension, one row per agency_key.
+    columns:
+      - name: agency_key
+        tests: [not_null, unique]
+      - name: top_tier_agency_key
+      - name: top_tier_agency_name
+        tests: [not_null]
+      - name: sub_tier_agency_name
+      - name: hierarchy_depth
+        tests: [not_null]
+      - name: contracting_office_code
+      - name: office_symbol
+      - name: contracting_office_name
+
+  - name: dim_psc
+    description: >
+      Gold PSC dimension, one row per psc_code. Canonical description chosen by
+      most frequent cleaned source description (tie: longest, then lexical).
+    columns:
+      - name: psc_code
+        tests: [not_null, unique]
+      - name: psc_description
+        tests: [not_null]
+      - name: description_count
+
+  - name: bridge_opportunity_award_match
+    description: >
+      Gold opportunity-award match bridge, one row per match_key. Canonical
+      award identifiers are exposed; review_status comes from ops.match_reviews.
+    columns:
+      - name: match_key
+        tests: [not_null, unique]
+      - name: notice_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('fact_opportunity_snapshot')
+                field: notice_id
+      - name: sam_award_number
+      - name: award_id
+      - name: generated_internal_id
+      - name: match_status
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['exact', 'candidate', 'conflict', 'unmatched', 'not_applicable']
+      - name: match_method
+        tests: [not_null]
+      - name: match_score
+        tests: [not_null]
+      - name: supplier_uei
+      - name: same_awarding_agency
+      - name: same_date
+      - name: review_status
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['pending_review', 'approved', 'rejected']
+
+  - name: mart_supplier_360
+    description: >
+      Gold supplier spend mart, one row per supplier_key. Amount metrics are
+      sums of transaction action amounts, not award totals or outlays.
+    columns:
+      - name: supplier_key
+        tests: [not_null, unique]
+      - name: supplier_name
+      - name: resolution_status
+      - name: transaction_count
+        tests: [not_null]
+      - name: net_transaction_action_total
+        description: Sum of transaction action amounts; not award total/outlay.
+      - name: distinct_awards
+      - name: first_action_date
+      - name: last_action_date
+
+  - name: mart_agency_pipeline
+    description: >
+      Gold agency pipeline mart, one row per
+      (agency_key, naics_code, reporting_period).
+    columns:
+      - name: agency_key
+        tests: [not_null]
+      - name: top_tier_agency_name
+        tests: [not_null]
+      - name: naics_code
+      - name: reporting_period
+      - name: transaction_count
+        tests: [not_null]
+      - name: net_transaction_action_total
+        description: Sum of transaction action amounts; not award total/outlay.
+      - name: distinct_awards
+
+  - name: mart_contract_modification_ledger
+    description: >
+      Gold contract modification ledger, one row per transaction_fingerprint.
+      Cumulative amount is partitioned by generated_internal_id.
+    columns:
+      - name: generated_internal_id
+        tests: [not_null]
+      - name: award_id
+        tests: [not_null]
+      - name: transaction_fingerprint
+        tests: [not_null, unique]
+      - name: action_date
+      - name: transaction_amount
+        description: USAspending transaction action amount; not award total/outlay.
+      - name: cumulative_net_transaction_amount
+        description: Windowed cumulative transaction action amount per award; not award total/outlay.
+      - name: supplier_key
+      - name: supplier_name
+      - name: supplier_uei
+      - name: agency_key
+      - name: top_tier_agency_name

@@ -1,0 +1,5 @@
+packages:
+- dbt-databricks
+- dbt-snowflake
+- dbt-bigquery
+- dbt-duckdb

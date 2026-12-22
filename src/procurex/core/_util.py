@@ -11,6 +11,11 @@ from procurex.connectors.base import ConnectorError
 def utc_today() -> date:
     """Return today's date in UTC.
 
+    All date-only windows (``window_start`` / ``window_end``) and the
+    ``ingest_date`` partition are interpreted in UTC. A run at 23:30 WIB
+    (UTC+7) falls on the previous UTC date, so operators should use the UTC
+    date when comparing against UTC-partitioned runs.
+
     Returns:
         The current UTC date as a :class:`datetime.date`.
     """

@@ -1,7 +1,7 @@
 [project]
 name = "procurex"
 version = "0.1.0"
-description = "Add your description here"
+description = "Procurex: procurement-intelligence lakehouse ingesting SAM.gov and USAspending API data to Databricks medallion architecture"
 readme = "README.md"
 authors = [
     { name = "Muhammad Wildan Maulana", email = "imwildanm@gmail.com" }
@@ -15,7 +15,10 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "dbt-databricks>=1.13.2",
+    "moto[s3]>=5,<6",
     "mypy>=1.11,<2.0",
+    "pyspark>=3.5,<3.6",
     "pytest>=8,<9",
     "ruff>=0.6,<1.0",
     "types-pyyaml>=6.0.12.20261206",
@@ -36,6 +39,10 @@ line-length = 120
 # fall back to requiring an explicit --watermark instead of aborting the CLI.
 "src/procurex/cli/ingest_sam.py" = ["BLE001"]
 "src/procurex/cli/ingest_usaspending.py" = ["BLE001"]
+"notebooks/bronze_ingest.py" = ["BLE001"]
+# Spark session creation can fail when no local JVM is available; the test
+# contract is to skip that run, not to crash the suite.
+"tests/unit/lakehouse/test_bronze_transforms.py" = ["BLE001"]
 
 [tool.mypy]
 python_version = "3.12"

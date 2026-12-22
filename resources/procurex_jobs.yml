@@ -7,43 +7,113 @@ resources:
   jobs:
     procurex_lakehouse:
       name: procurex-lakehouse
-      description: Bronze → silver → gold pipeline for PROCUREX procurement data.
-      timeout: "4h"
+      description: Bronze ingestion + dbt Silver/Gold/Quality for PROCUREX.
+      timeout_seconds: 14400
       max_concurrent_runs: 1
+      performance_target: STANDARD
+      tags:
+        project: procurex
       schedule:
         quartz_cron_expression: "0 0 2 * * ?"
         timezone_id: UTC
-        pause_status: PAUSED
+        pause_status: UNPAUSED
       tasks:
+        # --- TAMBAHAN: api_ingest incremental ---
+        - task_key: api_ingest
+          description: Incremental API ingest (SAM.gov + USAspending) into S3 raw/.
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../notebooks/api_ingest.py
+            source: WORKSPACE
+            base_parameters:
+              bucket: ${var.raw_bucket}
+              catalog: ${var.catalog}
+              ingest_date: ""
+              access_mode: external
+              volume_root: ""
+          timeout_seconds: 14400
+          max_retries: 1
+
         - task_key: bronze_ingest
-          description: Land raw JSON pages from S3 into the bronze schema.
+          depends_on:
+            - task_key: api_ingest
+          description: Land raw JSON pages from S3 into bronze observation tables.
           environment_key: serverless
           notebook_task:
             notebook_path: ../notebooks/bronze_ingest.py
             source: WORKSPACE
-          timeout: "1h"
+            base_parameters:
+              bucket: ${var.raw_bucket}
+              catalog: ${var.catalog}
+              ingest_date: ""
+              access_mode: external
+              volume_root: ""
+          timeout_seconds: 3600
           max_retries: 1
-        - task_key: silver_ingest
-          description: Normalize bronze records into the silver schema.
+
+        - task_key: dbt_seed
           depends_on:
             - task_key: bronze_ingest
-          environment_key: serverless
-          notebook_task:
-            notebook_path: ../notebooks/silver_ingest.py
-            source: WORKSPACE
-          timeout: "1h"
-          max_retries: 1
-        - task_key: gold_ingest
-          description: Build curated analytical products in the gold schema.
+          description: Load dbt seeds (match review state).
+          environment_key: dbt_env
+          dbt_task:
+            project_directory: ../dbt
+            commands:
+              - "dbt seed --profiles-dir . --target prod"
+            catalog: ${var.catalog}
+            schema: default
+            warehouse_id: ${var.warehouse_id}
+          timeout_seconds: 1800
+
+        - task_key: dbt_silver
           depends_on:
-            - task_key: silver_ingest
-          environment_key: serverless
-          notebook_task:
-            notebook_path: ../notebooks/gold_ingest.py
-            source: WORKSPACE
-          timeout: "1h"
-          max_retries: 1
+            - task_key: dbt_seed
+          description: Build Silver models.
+          environment_key: dbt_env
+          dbt_task:
+            project_directory: ../dbt
+            commands:
+              - "dbt run --profiles-dir . --target prod --select silver"
+            catalog: ${var.catalog}
+            schema: default
+            warehouse_id: ${var.warehouse_id}
+          timeout_seconds: 3600
+
+        - task_key: dbt_gold
+          depends_on:
+            - task_key: dbt_silver
+          description: Build Gold models.
+          environment_key: dbt_env
+          dbt_task:
+            project_directory: ../dbt
+            commands:
+              - "dbt run --profiles-dir . --target prod --select gold"
+            catalog: ${var.catalog}
+            schema: default
+            warehouse_id: ${var.warehouse_id}
+          timeout_seconds: 3600
+
+        - task_key: dbt_quality
+          depends_on:
+            - task_key: dbt_gold
+          description: Build and test quality models (critical checks fail task).
+          environment_key: dbt_env
+          dbt_task:
+            project_directory: ../dbt
+            commands:
+              - "dbt run --profiles-dir . --target prod --select quality"
+              - "dbt test --profiles-dir . --target prod --select quality"
+            catalog: ${var.catalog}
+            schema: default
+            warehouse_id: ${var.warehouse_id}
+          timeout_seconds: 3600
+
       environments:
         - environment_key: serverless
           spec:
             client: "2"
+        - environment_key: dbt_env
+          spec:
+            client: "2"
+            dependencies:
+              - "dbt-databricks>=1.13.2,<2.0"

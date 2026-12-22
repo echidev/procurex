@@ -14,12 +14,12 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date, timedelta
 from typing import Any
 
 from procurex.config.loader import get_config
-from procurex.connectors.base import BaseConnector, ConnectorError, RateLimitError, RawPage
+from procurex.connectors.base import BaseConnector, ConnectorError, RateLimitError, RawPage, RuntimeOptions
 from procurex.connectors.http import request_with_retry
 from procurex.core._util import decode_json_object, parse_iso_date, utc_today
 from procurex.storage import request_budget
@@ -122,11 +122,13 @@ class SamConnector(BaseConnector):
     entity_name = ENTITY_NAME
     default_page_size = DEFAULT_PAGE_SIZE
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, runtime: RuntimeOptions | None = None) -> None:
         """Initialise the SAM connector.
 
         Args:
             api_key: A valid SAM.gov public API key.  Must not be empty.
+            runtime: Optional runtime tuning options.  When ``None`` the connector
+                falls back to the values in ``config.yaml``.
 
         Raises:
             ConnectorError: If ``api_key`` is ``None`` or an empty string.
@@ -134,6 +136,7 @@ class SamConnector(BaseConnector):
         if not api_key or not api_key.strip():
             raise ConnectorError("SAM.gov API key is required")
         self._api_key = api_key
+        self._runtime = runtime or RuntimeOptions()
 
     def _base_url(self) -> str:
         return get_config().get_sam_base_url()
@@ -176,35 +179,56 @@ class SamConnector(BaseConnector):
         payload = decode_json_object(response, "SAM.gov")
         return {"status": "ok", "totalRecords": int(payload.get("totalRecords", 0))}
 
-    def fetch_page(self, request_context: Mapping[str, Any]) -> dict[str, Any]:
-        """Fetch one page of SAM.gov Opportunities results.
-
-        The ``request_context`` mapping must contain a ``params`` key whose value
-        is the query-parameter dict.  The API key is added here (not by the
-        caller) so that it never appears in any serialised request context.
-
-        Args:
-            request_context: Mapping containing a ``params`` dict.
-
-        Returns:
-            The parsed JSON payload dict.
-
-        Raises:
-            ConnectorError: If the HTTP request fails or the response is not valid
-                JSON.
-        """
+    def _fetch_page_response(
+        self,
+        request_context: Mapping[str, Any],
+        *,
+        before_attempt: Callable[[int, int], None] | None = None,
+        max_retry_wait_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Fetch a SAM.gov page and return raw bytes, payload, and parse status."""
         params = dict(request_context["params"])
         params["api_key"] = self._api_key
         config = get_config()
+        retry_wait = (
+            float(max_retry_wait_seconds)
+            if max_retry_wait_seconds is not None
+            else config.get_sam_max_retry_wait_seconds()
+        )
         response = request_with_retry(
             "GET",
             self._base_url(),
             params=params,
             headers=self._headers(),
             timeout=TIMEOUT,
-            max_retry_wait_seconds=config.get_sam_max_retry_wait_seconds(),
+            max_retry_wait_seconds=retry_wait,
+            before_attempt=before_attempt,
         )
-        return decode_json_object(response, "SAM.gov")
+        raw_bytes = getattr(response, "content", None)
+        if not isinstance(raw_bytes, bytes):
+            raw_bytes = b""
+        status_code = int(getattr(response, "status_code", 0) or 0)
+        try:
+            payload = decode_json_object(response, "SAM.gov")
+            parse_error = None
+        except ConnectorError:
+            logger.error(
+                "SAM.gov returned malformed JSON (status=%s bytes=%s)",
+                status_code,
+                len(raw_bytes),
+            )
+            payload = {}
+            parse_error = "malformed_json"
+        return {"payload": payload, "raw_bytes": raw_bytes, "status_code": status_code, "parse_error": parse_error}
+
+    def fetch_page(self, request_context: Mapping[str, Any]) -> dict[str, Any]:
+        """Fetch one page of SAM.gov Opportunities results.
+
+        The ``request_context`` mapping must contain a ``params`` key whose value
+        is the query-parameter dict.  The API key is injected only at request time
+        and must not be logged or persisted.
+        """
+        return self._fetch_page_response(request_context)["payload"]
 
     def persist_raw(
         self, response: Mapping[str, Any], metadata: Mapping[str, Any]
@@ -300,6 +324,7 @@ class SamConnector(BaseConnector):
         page_size: int,
         checkpoint: Mapping[str, Any] | None = None,
         max_pages: int | None = None,
+        on_page: Callable[[RawPage, Mapping[str, Any]], None] | None = None,
     ) -> tuple[list[RawPage], dict[str, Any]]:
         """Extract data for the initial window (full date range).
 
@@ -311,6 +336,10 @@ class SamConnector(BaseConnector):
             checkpoint: Optional checkpoint from a previous run (may be ``None``).
             max_pages: Hard limit on the number of pages to fetch; ``None`` means
                 use the connector default.
+            on_page: Optional callback invoked after every successfully fetched
+                page with the raw page and interim checkpoint state. The caller
+                must persist raw bytes before this callback returns; the connector
+                stops fetching further pages if the callback raises.
 
         Returns:
             A ``tuple`` of ``(pages, final_checkpoint)`` where ``pages`` is a list
@@ -321,7 +350,11 @@ class SamConnector(BaseConnector):
         effective_filters = dict(filters or {})
         effective_page_size = page_size if page_size is not None else config.get_sam_page_size()
         effective_max_pages = max_pages if max_pages is not None else config.get_sam_max_pages()
-        max_requests_cfg = int(getattr(self, "_max_requests_override", None) or config.get_sam_max_requests_per_run())
+        max_requests_cfg = int(
+            self._runtime.max_requests_per_run
+            if self._runtime.max_requests_per_run is not None
+            else config.get_sam_max_requests_per_run()
+        )
         max_requests = min(effective_max_pages, max_requests_cfg)
 
         if effective_page_size <= 0 or effective_page_size > 1000:
@@ -342,7 +375,7 @@ class SamConnector(BaseConnector):
                 and str(checkpoint.get("window_end")) == window_end
             )
             same_ncode = str(checkpoint.get("ncode")) == str(ncode) if ncode is not None else checkpoint.get("ncode") in (None, "")
-            same_mode = str(checkpoint.get("mode", "initial")) in {"initial", "incremental"}
+            same_mode = str(checkpoint.get("mode", "initial")) == "initial"
             if same_window and same_ncode and same_mode:
                 try:
                     offset = int(checkpoint.get("next_offset", checkpoint.get("last_offset", 0)))
@@ -354,10 +387,21 @@ class SamConnector(BaseConnector):
         total_records_from_api = 0
         budget_date = utc_today().isoformat()
         budget_run_id = str((checkpoint or {}).get("run_id") or uuid.uuid4().hex)
-        budget = int(getattr(self, "_daily_budget_override", None) or config.get_sam_daily_request_budget())
-        request_delay_override = getattr(self, "_request_delay_override", None)
-        request_delay = float(request_delay_override) if request_delay_override is not None else config.get_sam_request_delay_seconds()
-        max_retry_wait = float(getattr(self, "_max_retry_wait_override", None) or config.get_sam_max_retry_wait_seconds())
+        budget = int(
+            self._runtime.daily_request_budget
+            if self._runtime.daily_request_budget is not None
+            else config.get_sam_daily_request_budget()
+        )
+        request_delay = (
+            float(self._runtime.request_delay)
+            if self._runtime.request_delay is not None
+            else config.get_sam_request_delay_seconds()
+        )
+        max_retry_wait = (
+            float(self._runtime.max_retry_wait_seconds)
+            if self._runtime.max_retry_wait_seconds is not None
+            else config.get_sam_max_retry_wait_seconds()
+        )
         attempts_used = 0
         stop_reason: str | None = None
 
@@ -389,17 +433,11 @@ class SamConnector(BaseConnector):
                 offset=offset,
             )
             request_context = {"params": dict(params)}  # no api_key
-            params_with_key = dict(params)
-            params_with_key["api_key"] = self._api_key
             try:
-                response_raw = request_with_retry(
-                    "GET",
-                    self._base_url(),
-                    params=params_with_key,
-                    headers=self._headers(),
-                    timeout=TIMEOUT,
-                    max_retry_wait_seconds=max_retry_wait,
+                page_response = self._fetch_page_response(
+                    request_context,
                     before_attempt=_before_attempt,
+                    max_retry_wait_seconds=max_retry_wait,
                 )
             except RateLimitError as exc:
                 stop_reason = "rate_limited"
@@ -410,28 +448,56 @@ class SamConnector(BaseConnector):
                     budget=budget,
                     run_id=budget_run_id,
                     cooldown_until=exc.retry_after_at,
+                    max_cooldown_seconds=config.get_sam_max_rate_limit_cooldown_seconds(),
                 )
                 break
             except RuntimeError:
                 break
-            payload = decode_json_object(response_raw, "SAM.gov")
 
-            total_records_from_api = int(payload.get("totalRecords", 0))
+            payload = dict(page_response.get("payload") or {})
+            raw_bytes = page_response.get("raw_bytes")
+            if not isinstance(raw_bytes, bytes) or not raw_bytes:
+                raw_bytes = b""
+            parse_error = page_response.get("parse_error")
+            if parse_error:
+                logger.error("SAM.gov returned malformed JSON (offset=%s bytes=%s)", offset, len(raw_bytes))
+
+            total_records_from_api = int(payload.get("totalRecords", 0)) if not parse_error else 0
             data = payload.get("opportunitiesData", payload.get("data", []))
-            record_count = len(data) if isinstance(data, list) else 0
+            record_count = len(data) if isinstance(data, list) and not parse_error else 0
 
-            pages.append(
-                RawPage(
-                    entity=self.entity_name,
-                    page_index=offset,
-                    request_context=request_context,
-                    payload=payload,
-                    record_count=record_count,
-                )
+            page = RawPage(
+                entity=self.entity_name,
+                page_index=offset,
+                request_context=request_context,
+                payload=payload,
+                record_count=record_count,
+                raw_bytes=raw_bytes or None,
+                parse_error=parse_error,
             )
+            pages.append(page)
             records_seen += record_count
             offset += effective_page_size
 
+            if on_page is not None:
+                page_state: dict[str, Any] = {
+                    "last_offset": offset,
+                    "next_offset": offset,
+                    "records_seen": records_seen,
+                    "window_start": window_start,
+                    "window_end": window_end,
+                    "ncode": str(ncode) if ncode is not None else None,
+                    "attempts_used": attempts_used,
+                    "budget_date": budget_date,
+                    "stop_reason": stop_reason,
+                    "total_records": total_records_from_api,
+                    "status": "running",
+                }
+                on_page(page, page_state)
+
+            if parse_error:
+                stop_reason = parse_error
+                break
             if total_records_from_api <= 0:
                 stop_reason = "no_more_records"
                 break
@@ -473,6 +539,7 @@ class SamConnector(BaseConnector):
         page_size: int,
         checkpoint: Mapping[str, Any] | None = None,
         max_pages: int | None = None,
+        on_page: Callable[[RawPage, Mapping[str, Any]], None] | None = None,
     ) -> tuple[list[RawPage], dict[str, Any]]:
         """Extract data incrementally using a watermark / overlap window.
 
@@ -508,6 +575,7 @@ class SamConnector(BaseConnector):
             page_size=page_size,
             checkpoint=checkpoint,
             max_pages=max_pages,
+            **({"on_page": on_page} if on_page is not None else {}),
         )
         checkpoint_state = {
             **checkpoint_state,

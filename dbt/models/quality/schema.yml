@@ -1,0 +1,40 @@
+version: 2
+
+models:
+  - name: rule_results
+    description: Quality rule results.
+    columns:
+      - name: check_id
+        tests: [not_null]
+      - name: table_name
+        tests: [not_null]
+      - name: severity
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['critical', 'high', 'medium']
+      - name: passed
+        tests: [not_null]
+      - name: failed_record_count
+        tests: [not_null]
+
+  - name: failed_records
+    description: Failed check summary.
+    columns:
+      - name: check_id
+        tests: [not_null]
+      - name: table_name
+        tests: [not_null]
+      - name: failed_record_count
+        tests: [not_null]
+
+  - name: schema_drift
+    description: Schema drift snapshot.
+    columns:
+      - name: table_name
+        tests: [not_null]
+      - name: column_name
+        tests: [not_null]
+      - name: data_type
+        tests: [not_null]

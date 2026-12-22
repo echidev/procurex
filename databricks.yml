@@ -1,6 +1,5 @@
 bundle:
   name: procurex
-  version: "0.1.0"
 
 include:
   - resources/*.yml
@@ -9,6 +8,12 @@ variables:
   catalog:
     description: Unity Catalog name holding bronze/silver/gold schemas.
     default: procurex
+  raw_bucket:
+    description: S3 bucket holding raw pages and ingestion manifests.
+    default: procurex-mwm-dev
+  warehouse_id:
+    description: SQL warehouse id for dbt tasks.
+    default: ""
 
 targets:
   dev:
@@ -19,4 +24,4 @@ targets:
   prod:
     mode: production
     workspace:
-      root_path: /Shared/procurex/${bundle.name}/${bundle.target}
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}

@@ -7,6 +7,7 @@ import os
 from typing import Any, cast
 
 from procurex.config.loader import get_config
+from procurex.connectors.base import RuntimeOptions
 from procurex.connectors.sam import SamConnector
 from procurex.pipelines.ingest import (
     ExtractionMode,
@@ -44,8 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
 def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     cfg = get_config()
     mode = cast(ExtractionMode, args.mode or cfg.get_ingest_mode())
-    window_start = args.window_start or cfg.get_ingest_window_start()
-    window_end = args.window_end or cfg.get_ingest_window_end()
+    window_start = args.window_start or cfg.get_sam_window_start()
+    window_end = args.window_end or cfg.get_sam_window_end()
     watermark = args.watermark
     if getattr(args, "no_ncode", False):
         ncode = None
@@ -82,11 +83,17 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     if args.dry_run:
         # Validate config-derived values without making network/S3 calls.
         _ = cfg.get_sam_base_url()
-        _ = cfg.get_sam_max_window_days()
+        max_days = cfg.get_sam_max_window_days()
         if mode == "initial" and (not window_start or not window_end):
             raise ValueError("window_start and window_end are required for initial mode")
         if mode == "incremental" and not watermark and not args.resume:
             raise ValueError("watermark is required for incremental mode")
+        if mode == "initial" and window_start and window_end:
+            batches = split_window_into_batches(str(window_start), str(window_end), max_window_days=max_days)
+            if len(batches) > 1 and not getattr(args, "rolling", False):
+                raise ValueError(
+                    f"SAM window exceeds {max_days} days ({len(batches)} batches). Re-run with --rolling."
+                )
 
         effective_window_start = window_start
         effective_window_end = window_end
@@ -157,16 +164,13 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     api_key = os.environ.get(cfg.sam.get("api_key_env", "SAM_API_KEY")) or cfg.get_sam_api_key()
-    # apply CLI overrides into config-like connector behavior via env-free monkey patch on instance
-    connector = SamConnector(api_key=api_key)
-    # stash runtime tuning on connector for extract path
-    connector._max_requests_override = max_requests  # type: ignore[attr-defined]
-    connector._daily_budget_override = daily_budget  # type: ignore[attr-defined]
-    connector._request_delay_override = request_delay  # type: ignore[attr-defined]
-    connector._max_retry_wait_override = max_retry_wait  # type: ignore[attr-defined]
+    connector = SamConnector(api_key=api_key, runtime=RuntimeOptions(
+        request_delay=request_delay,
+        max_requests_per_run=max_requests,
+        daily_request_budget=daily_budget,
+        max_retry_wait_seconds=max_retry_wait,
+    ))
     if getattr(args, "rolling", False):
-        if bool(args.resume):
-            raise ValueError("--resume is not supported with --rolling; rerun rolling to skip completed batches")
         return run_extract_rolling(
             connector,
             window_start=str(window_start),
@@ -178,6 +182,7 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
             force=bool(args.force),
             write_manifest=not bool(args.no_manifest),
             run_id_prefix=args.run_id,
+            resume=bool(args.resume),
         )
     return run_extract(
         connector,

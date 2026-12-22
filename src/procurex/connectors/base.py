@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,6 +53,27 @@ class RawPage:
     request_context: dict[str, Any]
     payload: dict[str, Any]
     record_count: int = 0
+    raw_bytes: bytes | None = None
+    parse_error: str | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeOptions:
+    """Immutable runtime tuning options for a connector, supplied at construction time.
+
+    Each field may be ``None``; when ``None`` the connector falls back to the
+    values read from ``config.yaml`` and then to the hard‑coded defaults that the
+    connector already uses.
+    """
+    request_delay: float | None = None
+    max_requests_per_run: int | None = None
+    daily_request_budget: int | None = None
+    max_retry_wait_seconds: float | None = None
+    circuit_breaker_5xx_limit: int | None = None
+    circuit_breaker_cooldown_seconds: float | None = None
+    max_pages: int | None = None
+    max_window_days: int | None = None
+    incremental_overlap_days: int | None = None
 
 
 class BaseConnector(ABC):
@@ -158,6 +179,7 @@ class BaseConnector(ABC):
         page_size: int,
         checkpoint: Mapping[str, Any] | None = None,
         max_pages: int | None = None,
+        on_page: Callable[[RawPage, Mapping[str, Any]], None] | None = None,
     ) -> tuple[list[RawPage], dict[str, Any]]:
         """Extract data for the initial window (full date range).
 
@@ -185,6 +207,7 @@ class BaseConnector(ABC):
         page_size: int,
         checkpoint: Mapping[str, Any] | None = None,
         max_pages: int | None = None,
+        on_page: Callable[[RawPage, Mapping[str, Any]], None] | None = None,
     ) -> tuple[list[RawPage], dict[str, Any]]:
         """Extract data incrementally using a watermark / overlap window.
 

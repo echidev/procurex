@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+      - name: Install deps
+        run: uv sync --group dev
+      - name: Ruff
+        run: uv run ruff check src scripts tests notebooks
+      - name: Mypy
+        run: uv run mypy
+      - name: Pytest
+        run: uv run python -m pytest -q
+      - name: dbt parse
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+          DATABRICKS_CATALOG: ${{ secrets.DATABRICKS_CATALOG }}
+        run: |
+          cp dbt/profiles.yml.example dbt/profiles.yml
+          export DATABRICKS_HOST="${DATABRICKS_HOST:-https://example.databricks.com}"
+          export DATABRICKS_HTTP_PATH="${DATABRICKS_HTTP_PATH:-/sql/1.0/warehouses/example}"
+          export DATABRICKS_TOKEN="${DATABRICKS_TOKEN:-dummy}"
+          export DATABRICKS_CATALOG="${DATABRICKS_CATALOG:-procurex}"
+          if [ -n "${DATABRICKS_CLIENT_ID}" ] && [ -n "${DATABRICKS_CLIENT_SECRET}" ]; then
+            export DATABRICKS_AUTH_TYPE="${DATABRICKS_AUTH_TYPE:-oauth}"
+            export DATABRICKS_TOKEN=""
+            echo "dbt parse using Databricks secrets (OAuth service principal env present)"
+          else
+            export DATABRICKS_AUTH_TYPE="${DATABRICKS_AUTH_TYPE:-token}"
+            echo "dbt parse using placeholder/fallback env (Databricks secrets not fully set)"
+          fi
+          uv run --with dbt-databricks dbt parse --project-dir dbt --profiles-dir dbt
+
+      - uses: databricks/setup-cli@v0.246.0
+
+      - name: Databricks bundle validate (dev)
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+          DATABRICKS_WAREHOUSE_ID: ${{ secrets.DATABRICKS_WAREHOUSE_ID }}
+        run: |
+          if [ -n "${DATABRICKS_CLIENT_ID}" ] && [ -n "${DATABRICKS_CLIENT_SECRET}" ]; then
+            unset DATABRICKS_TOKEN
+            export DATABRICKS_AUTH_TYPE=oauth
+          fi
+          if [ -n "${DATABRICKS_HOST}" ] && { [ -n "${DATABRICKS_TOKEN}" ] || { [ -n "${DATABRICKS_CLIENT_ID}" ] && [ -n "${DATABRICKS_CLIENT_SECRET}" ]; }; }; then
+            databricks bundle validate --strict --target dev ${DATABRICKS_WAREHOUSE_ID:+--var warehouse_id=$DATABRICKS_WAREHOUSE_ID}
+          else
+            echo "Skipping bundle validate: Databricks secrets not configured"
+          fi
+      - name: Secret scan (tracked files)
+        run: |
+          if git grep -nI -E "(AKIA[0-9A-Z]{16}|-----BEGIN (RSA|EC|OPENSSH) PRIVATE KEY-----|xox[baprs]-|ghp_[A-Za-z0-9]{36})" -- . ':!uv.lock'; then
+            echo "Potential secret pattern found" >&2
+            exit 1
+          fi

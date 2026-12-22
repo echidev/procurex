@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from procurex.config.loader import AppConfig, ConfigError
-from procurex.connectors.base import ConnectorError
+from procurex.connectors.base import ConnectorError, RuntimeOptions
 from procurex.connectors.usaspending import UsaSpendingConnector
 
 
@@ -78,10 +78,11 @@ def test_post_page_recovers_after_transient_5xx(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("procurex.connectors.usaspending.request_with_retry", fake_request)
     monkeypatch.setattr("procurex.connectors.usaspending.time.sleep", lambda _s: None)
 
-    connector = UsaSpendingConnector(entity="transactions")
-    connector._circuit_breaker_5xx_limit_override = 3
-    connector._circuit_breaker_cooldown_override = 0.0
-    connector._request_delay_override = 0.0
+    connector = UsaSpendingConnector(entity="transactions", runtime=RuntimeOptions(
+        circuit_breaker_5xx_limit=3,
+        circuit_breaker_cooldown_seconds=0.0,
+        request_delay=0.0,
+    ))
 
     result = connector._post_page({})
     assert calls["n"] == 2
@@ -98,10 +99,11 @@ def test_post_page_raises_after_bounded_5xx_attempts(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("procurex.connectors.usaspending.request_with_retry", fake_request)
     monkeypatch.setattr("procurex.connectors.usaspending.time.sleep", lambda _s: None)
 
-    connector = UsaSpendingConnector(entity="transactions")
-    connector._circuit_breaker_5xx_limit_override = 2
-    connector._circuit_breaker_cooldown_override = 0.0
-    connector._request_delay_override = 0.0
+    connector = UsaSpendingConnector(entity="transactions", runtime=RuntimeOptions(
+        circuit_breaker_5xx_limit=2,
+        circuit_breaker_cooldown_seconds=0.0,
+        request_delay=0.0,
+    ))
 
     with pytest.raises(ConnectorError):
         connector._post_page({})
@@ -118,10 +120,11 @@ def test_post_page_does_not_retry_client_errors(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("procurex.connectors.usaspending.request_with_retry", fake_request)
     monkeypatch.setattr("procurex.connectors.usaspending.time.sleep", lambda _s: None)
 
-    connector = UsaSpendingConnector(entity="transactions")
-    connector._circuit_breaker_5xx_limit_override = 5
-    connector._circuit_breaker_cooldown_override = 0.0
-    connector._request_delay_override = 0.0
+    connector = UsaSpendingConnector(entity="transactions", runtime=RuntimeOptions(
+        circuit_breaker_5xx_limit=5,
+        circuit_breaker_cooldown_seconds=0.0,
+        request_delay=0.0,
+    ))
 
     with pytest.raises(ConnectorError):
         connector._post_page({})
@@ -137,10 +140,11 @@ def test_extract_initial_applies_request_delay_between_pages(monkeypatch: pytest
     monkeypatch.setattr("procurex.connectors.usaspending.request_with_retry", fake_request)
     monkeypatch.setattr("procurex.connectors.usaspending.time.sleep", lambda s: sleeps.append(float(s)))
 
-    connector = UsaSpendingConnector(entity="transactions")
-    connector._request_delay_override = 0.5
-    connector._circuit_breaker_5xx_limit_override = 5
-    connector._circuit_breaker_cooldown_override = 0.0
+    connector = UsaSpendingConnector(entity="transactions", runtime=RuntimeOptions(
+        request_delay=0.5,
+        circuit_breaker_5xx_limit=5,
+        circuit_breaker_cooldown_seconds=0.0,
+    ))
 
     pages, checkpoint = connector.extract_initial(
         window_start="2025-10-01",

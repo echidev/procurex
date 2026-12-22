@@ -67,3 +67,24 @@ def test_usaspending_rolling_dry_run(monkeypatch):
     assert result["source"] == "usaspending"
     assert result["rolling"] is True
     assert result["batch_count"] > 1
+
+def test_usaspending_rolling_accepts_resume_in_dry_run(monkeypatch):
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    args = _ingest_subparsers().choices["usaspending"].parse_args(
+        [
+            "--mode",
+            "initial",
+            "--window-start",
+            "2025-01-01",
+            "--window-end",
+            "2025-12-31",
+            "--max-window-days",
+            "90",
+            "--rolling",
+            "--resume",
+            "--dry-run",
+        ]
+    )
+    result = ingest_usaspending.run_from_args(args)
+    assert result["status"] == "dry_run"
+    assert result["resume"] is True

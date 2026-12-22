@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -15,6 +16,21 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_BACKOFF_SECONDS = 1.0
 DEFAULT_TIMEOUT = (5.0, 30.0)
 DEFAULT_MAX_RETRY_WAIT_SECONDS = 60.0
+
+_SECRET_QUERY_PATTERN = re.compile(
+    r"([?&][^=&]*?(?:key|token|secret|password|auth|credential)[^=&]*=)([^&#\s]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_text(value: str) -> str:
+    """Redact credential-like query parameters from arbitrary error text.
+
+    Requests exceptions can embed the full prepared URL (including the query
+    string) in their message.  SAM injects ``api_key`` as a query parameter, so
+    raw exception text must never be surfaced to logs or callers.
+    """
+    return _SECRET_QUERY_PATTERN.sub(r"\1<redacted>", value)
 
 
 def _parse_retry_after_at(value: str | None) -> datetime | None:
@@ -70,13 +86,13 @@ def _response_error_detail(response: requests.Response, limit: int = 500) -> str
         payload = response.json()
     except ValueError:
         text = getattr(response, "text", "") or ""
-        return text.strip()[:limit]
+        return _redact_text(text.strip()[:limit])
     if isinstance(payload, dict):
         for key in ("message", "detail", "error", "errors"):
             value = payload.get(key)
             if value:
-                return str(value)[:limit]
-    return str(payload)[:limit]
+                return _redact_text(str(value)[:limit])
+    return _redact_text(str(payload)[:limit])
 
 
 def request_with_retry(
@@ -184,8 +200,10 @@ def request_with_retry(
     if last_status is not None:
         details.append(f"last_status={last_status}")
     if last_retry_after:
-        details.append(f"retry_after={last_retry_after!r}")
+        details.append(f"retry_after={_redact_text(repr(last_retry_after))}")
     if last_error is not None:
-        details.append(f"last_error={type(last_error).__name__}:{last_error}")
+        details.append(f"last_error={type(last_error).__name__}:{_redact_text(str(last_error))}")
     detail_str = ", ".join(details)
-    raise ConnectorError(f"Request to {url} failed after {max_retries} retries ({detail_str})") from last_error
+    raise ConnectorError(
+        _redact_text(f"Request to {url} failed after {max_retries} retries ({detail_str})")
+    ) from last_error

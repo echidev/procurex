@@ -86,6 +86,7 @@ def test_resume_autoloads_checkpoint(monkeypatch):
     monkeypatch.setattr("procurex.pipelines.ingest.checkpoint_store.load_checkpoint", fake_load_checkpoint)
     monkeypatch.setattr("procurex.pipelines.ingest.manifest_store.load_idempotency_index", lambda *a, **k: None)
     monkeypatch.setattr("procurex.pipelines.ingest.manifest_store.write_manifest", lambda *a, **k: {"uri": "s3://b/m.json", "sha256": "x", "key": "m.json"})
+    monkeypatch.setattr("procurex.pipelines.ingest.s3.upload_json_with_hash", lambda *a, **k: {"uri": "s3://b/m.json", "sha256": "x", "key": "m.json"})
     monkeypatch.setattr("procurex.pipelines.ingest.manifest_store.write_idempotency_index", lambda *a, **k: "s3://b/i.json")
 
     result = run_extract(
@@ -102,3 +103,22 @@ def test_resume_autoloads_checkpoint(monkeypatch):
     assert result["status"] == "completed"
     assert connector.last_checkpoint_arg is not None
     assert connector.last_checkpoint_arg["next_offset"] == 100
+
+
+def test_resume_rejects_empty_checkpoint(monkeypatch):
+    connector = DummyConnector()
+    monkeypatch.setattr("procurex.pipelines.ingest.checkpoint_store.load_checkpoint", lambda source, entity: {})
+
+    import pytest
+
+    with pytest.raises(ValueError, match="empty checkpoint"):
+        run_extract(
+            connector,
+            mode="initial",
+            window_start="2025-01-01",
+            window_end="2025-01-31",
+            filters={"ncode": "541512"},
+            page_size=100,
+            write_manifest=True,
+            resume=True,
+        )

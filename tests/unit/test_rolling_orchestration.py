@@ -49,6 +49,7 @@ def mock_run_extract(monkeypatch, captured_calls):
         filters=None,
         page_size=None,
         max_pages=None,
+        checkpoint=None,
         run_id=None,
         force=False,
         write_manifest=True,
@@ -63,6 +64,7 @@ def mock_run_extract(monkeypatch, captured_calls):
                 "filters": filters,
                 "page_size": page_size,
                 "max_pages": max_pages,
+                "checkpoint": checkpoint,
                 "run_id": run_id,
                 "force": force,
                 "write_manifest": write_manifest,
@@ -200,3 +202,44 @@ def test_rolling_propagates_extract_error(mock_run_extract, monkeypatch):
             max_window_days=365,
             write_manifest=False,
         )
+
+
+def test_rolling_resume_forwards_only_matching_checkpoint(mock_run_extract, captured_calls, monkeypatch):
+    mock_run_extract.outcomes = [_batch_result("completed", 1), _batch_result("completed", 2)]
+    from procurex.pipelines.ingest import build_batch_fingerprint
+
+    connector = DummyConnector()
+    second_window = {"window_start": "2025-01-02", "window_end": "2025-07-03"}
+    matching_fp = build_batch_fingerprint(
+        connector=connector,  # type: ignore[arg-type]
+        mode="initial",
+        window_start=second_window["window_start"],
+        window_end=second_window["window_end"],
+        watermark=None,
+        filters={},
+        page_size=connector.default_page_size,
+        max_pages=None,
+    )
+    checkpoint = {
+        "source": "dummy",
+        "entity": "things",
+        "mode": "initial",
+        "window_start": second_window["window_start"],
+        "window_end": second_window["window_end"],
+        "fingerprint": matching_fp,
+        "ncode": None,
+    }
+    monkeypatch.setattr(ingest_module.checkpoint_store, "load_checkpoint", lambda *a, **k: checkpoint)
+    result = run_extract_rolling(
+        connector,  # type: ignore[arg-type]
+        window_start="2025-01-01",
+        window_end="2025-12-31",
+        max_window_days=183,
+        write_manifest=False,
+        resume=True,
+    )
+    assert result["status"] == "completed"
+    assert captured_calls[0]["resume"] is False
+    assert captured_calls[0]["checkpoint"] is None
+    assert captured_calls[1]["resume"] is False  # checkpoint only loaded once; second batch has different window
+    assert captured_calls[1]["checkpoint"] is None

@@ -1,0 +1,217 @@
+version: 2
+
+models:
+  - name: opportunity_snapshot
+    description: Current SAM opportunity per notice_id (latest observed). No raw ingestion lineage columns.
+    columns:
+      - name: notice_id
+        tests: [not_null, unique]
+      - name: solicitation_number
+      - name: title
+      - name: notice_type
+      - name: base_type
+      - name: posted_date
+      - name: publish_date
+      - name: response_deadline
+      - name: archive_date
+      - name: is_active
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [true, false]
+                quote: false
+      - name: naics_code
+      - name: classification_code
+      - name: award_number
+      - name: award_date
+      - name: award_amount
+      - name: awardee_name
+      - name: awardee_city
+      - name: awardee_city_code
+      - name: awardee_state
+      - name: awardee_state_code
+      - name: awardee_country
+      - name: awardee_country_code
+      - name: awardee_zip
+      - name: agency_path
+      - name: agency_key
+      - name: top_tier_agency_key
+      - name: top_tier_agency_clean
+      - name: hierarchy_depth
+      - name: observed_at
+        tests: [not_null]
+
+  - name: opportunity_snapshot_history
+    description: Observed SAM opportunity versions per (notice_id, observed_at). No lineage columns.
+    columns:
+      - name: notice_id
+        tests: [not_null]
+      - name: observed_at
+        tests: [not_null]
+      - name: is_active
+        tests:
+          - not_null
+      - name: posted_date
+      - name: award_number
+
+  - name: contract_transaction
+    description: USAspending transactions, grain one row per transaction_fingerprint. Atomic NAICS/PSC. No raw ingestion lineage columns.
+    columns:
+      - name: transaction_fingerprint
+        tests: [not_null, unique]
+      - name: generated_internal_id
+        tests: [not_null]
+      - name: internal_id
+        description: Informational source attribute only; not a Gold key.
+      - name: award_id
+        tests: [not_null]
+      - name: normalized_award_id
+        tests: [not_null]
+      - name: modification_number
+      - name: action_date
+      - name: transaction_amount
+      - name: recipient_name
+      - name: recipient_uei
+      - name: supplier_key
+      - name: awarding_agency
+      - name: awarding_sub_agency
+      - name: funding_agency
+      - name: naics_code
+      - name: naics_description
+      - name: psc_code
+      - name: psc_code_description
+      - name: agency_key
+      - name: top_tier_agency_key
+
+  - name: contract_award
+    description: USAspending awards, grain one row per generated_internal_id (latest). award_id kept as raw business attribute (not unique); normalized_award_id is the cross-source match key. No award_type (not provided by source). No lineage columns.
+    columns:
+      - name: generated_internal_id
+        tests: [not_null, unique]
+      - name: award_id
+        tests: [not_null]
+      - name: normalized_award_id
+      - name: internal_id
+      - name: recipient_name
+      - name: recipient_name_clean
+      - name: recipient_name_key
+      - name: recipient_uei
+      - name: awarding_agency
+      - name: awarding_sub_agency
+      - name: funding_agency
+      - name: agency_slug
+      - name: awarding_agency_id
+      - name: agency_key
+      - name: start_date
+      - name: end_date
+      - name: award_amount
+      - name: last_modified_at
+      - name: naics_code
+      - name: naics_description
+      - name: psc_code
+      - name: psc_code_description
+      - name: psc_category
+
+  - name: supplier_identity
+    description: Supplier identity (PK supplier_key). UEI-first; no duplicated uei column.
+    columns:
+      - name: supplier_key
+        tests: [not_null, unique]
+      - name: supplier_key_clean
+      - name: supplier_name
+      - name: supplier_name_clean
+      - name: supplier_name_key
+      - name: resolution_status
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['resolved_uei', 'unresolved_name']
+
+  - name: supplier_name_alias
+    description: Supplier name aliases (3NF child).
+    columns:
+      - name: supplier_key
+        tests: [not_null]
+      - name: supplier_key_clean
+      - name: supplier_name
+        tests: [not_null]
+      - name: supplier_name_clean
+      - name: supplier_name_key
+
+  - name: supplier_source
+    description: Supplier source membership (logical source system, not run id).
+    columns:
+      - name: supplier_key
+        tests: [not_null]
+      - name: supplier_key_clean
+      - name: source_system
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['usaspending', 'sam_gov']
+
+  - name: agency_identity
+    description: Parsed agency hierarchy (PK agency_key). SAM dot-paths are split into levels.
+    columns:
+      - name: agency_key
+        tests: [not_null, unique]
+      - name: top_tier_agency_clean
+        tests: [not_null]
+      - name: top_tier_agency_key
+        tests: [not_null]
+      - name: sub_tier_agency_clean
+      - name: command_or_division
+      - name: major_command
+      - name: contracting_office_code
+      - name: office_symbol
+      - name: contracting_office_name
+      - name: hierarchy_depth
+        tests: [not_null]
+      - name: agency_path_raw
+        tests: [not_null]
+
+  - name: agency_source
+    description: Agency source membership (logical source system).
+    columns:
+      - name: agency_key
+        tests: [not_null]
+      - name: source_system
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['usaspending', 'sam_gov']
+
+  - name: procurement_opportunity_award_match
+    description: Opportunity-award match candidates. Typed evidence columns; raw and normalized award ids are explicit; no lineage JSON payload.
+    columns:
+      - name: match_key
+        tests: [not_null, unique]
+      - name: notice_id
+        tests: [not_null]
+      - name: sam_award_number
+      - name: normalized_sam_award_number
+      - name: usaspending_award_id
+      - name: normalized_award_id
+      - name: usaspending_generated_internal_id
+      - name: match_status
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['exact', 'candidate', 'conflict', 'unmatched', 'not_applicable']
+      - name: match_method
+        tests: [not_null]
+      - name: match_score
+        tests: [not_null]
+      - name: usaspending_uei
+      - name: same_awarding_agency
+      - name: same_date
+      - name: agency_conflict
+      - name: date_conflict
+      - name: date_distance_days
+      - name: award_identity_variants
+      - name: uei_variants

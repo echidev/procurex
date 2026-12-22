@@ -118,6 +118,58 @@ def upload_json_with_hash(key: str, payload: Mapping[str, Any]) -> dict[str, Any
     }
 
 
+def download_json_with_etag(key: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Download JSON object and ETag when present."""
+    bucket = _bucket_name()
+    client = _client()
+    try:
+        response = client.get_object(Bucket=bucket, Key=key)
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        if isinstance(response, dict):
+            code = str(response.get("Error", {}).get("Code", ""))
+            if code in {"404", "NoSuchKey", "NotFound"}:
+                return None, None
+        if exc.__class__.__name__ in {"NoSuchKey", "NotFound"}:
+            return None, None
+        raise
+    raw = response["Body"].read()
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise S3ConfigurationError(f"S3 object is not a JSON object: s3://{bucket}/{key}")
+    etag = response.get("ETag")
+    return payload, str(etag) if etag else None
+
+
+def upload_json_if_match(key: str, payload: Mapping[str, Any], *, if_match: str | None) -> bool:
+    """Upload JSON only when ETag matches (or object missing when if_match is None)."""
+    bucket = _bucket_name()
+    body = dumps_json(payload)
+    client = _client()
+    kwargs: dict[str, Any] = {
+        "Bucket": bucket,
+        "Key": key,
+        "Body": body,
+        "ContentType": "application/json",
+    }
+    if if_match:
+        kwargs["IfMatch"] = if_match
+    else:
+        kwargs["IfNoneMatch"] = "*"
+    try:
+        client.put_object(**kwargs)
+        return True
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        if isinstance(response, dict):
+            code = str(response.get("Error", {}).get("Code", ""))
+            if code in {"PreconditionFailed", "412"}:
+                return False
+        if exc.__class__.__name__ in {"PreconditionFailed"}:
+            return False
+        raise
+
+
 def download_json(key: str) -> dict[str, Any]:
     """Download and parse a JSON object from configured S3 bucket."""
     bucket = _bucket_name()
@@ -146,6 +198,14 @@ def object_exists(key: str) -> bool:
         if exc.__class__.__name__ in {"NoSuchKey", "NotFound"}:
             return False
         raise
+
+
+def upload_bytes(key: str, body: bytes, content_type: str = "application/octet-stream") -> str:
+    """Upload raw bytes and return the S3 URI."""
+    bucket = _bucket_name()
+    client = _client()
+    client.put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type)
+    return f"s3://{bucket}/{key}"
 
 
 def upload_zip(key: str, zip_bytes: bytes) -> dict[str, Any]:

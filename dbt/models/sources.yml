@@ -1,0 +1,66 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: >
+      Observation-level Bronze Delta tables written by the PySpark
+      ``notebooks/bronze_ingest.py`` job. Each row is one source record captured
+      from an immutable raw page; the record payload is preserved verbatim in
+      ``payload_json`` with a deterministic ``payload_hash``.
+    database: "{{ var('catalog') }}"
+    schema: bronze
+    tables:
+      - name: sam_opportunity_observation
+        description: One SAM.gov opportunity notice payload per observation.
+        columns:
+          - name: notice_id
+          - name: observed_at
+          - name: payload_hash
+          - name: payload_json
+          - name: run_id
+          - name: ingest_date
+          - name: object_uri
+      - name: usaspending_award_observation
+        description: One USAspending award search row per observation.
+        columns:
+          - name: award_id
+          - name: observed_at
+          - name: payload_hash
+          - name: payload_json
+          - name: run_id
+          - name: ingest_date
+          - name: object_uri
+      - name: usaspending_transaction_observation
+        description: One USAspending transaction search row per observation.
+        columns:
+          - name: award_id
+          - name: generated_internal_id
+          - name: modification_number
+          - name: action_date
+          - name: transaction_amount
+          - name: row_fingerprint
+          - name: payload_hash
+          - name: payload_json
+          - name: run_id
+          - name: ingest_date
+          - name: object_uri
+      - name: ingestion_run_manifest
+        description: Mirrored ingestion run manifests per source/entity/run.
+
+  - name: ops
+    description: Operational bookkeeping tables mirrored from ingestion.
+    database: "{{ var('catalog') }}"
+    schema: ops
+    tables:
+      - name: bronze_reconciliation
+        description: Page-level manifest vs parsed observation count reconciliation.
+        columns:
+          - name: source
+          - name: entity
+          - name: ingest_date
+          - name: run_id
+          - name: page
+          - name: manifest_records
+          - name: raw_records
+          - name: status
+

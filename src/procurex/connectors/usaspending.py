@@ -18,12 +18,12 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
 from procurex.config.loader import get_config
-from procurex.connectors.base import BaseConnector, ConnectorError, RawPage
+from procurex.connectors.base import BaseConnector, ConnectorError, RawPage, RuntimeOptions
 from procurex.connectors.http import request_with_retry
 from procurex.core._util import decode_json_object, parse_iso_date, utc_today
 from procurex.storage import s3 as s3_helper
@@ -94,12 +94,14 @@ class UsaSpendingConnector(BaseConnector):
     source_name = SOURCE_NAME
     default_page_size = DEFAULT_PAGE_SIZE
 
-    def __init__(self, entity: str = DEFAULT_ENTITY) -> None:
+    def __init__(self, entity: str = DEFAULT_ENTITY, runtime: RuntimeOptions | None = None) -> None:
         """Initialise the USAspending connector.
 
         Args:
             entity: Either ``"transactions"`` or ``"awards"``.  Defaults to
                 ``"transactions"``.
+            runtime: Optional runtime tuning options.  When ``None`` the connector
+                falls back to the values in ``config.yaml``.
 
         Raises:
             ConnectorError: If ``entity`` is not one of the two supported values.
@@ -115,12 +117,25 @@ class UsaSpendingConnector(BaseConnector):
         _page_size = config.get_usaspending_page_size()
         self.default_page_size = _page_size if _page_size > 0 else DEFAULT_PAGE_SIZE
 
-        # Resilience controls. Overrides are set by the CLI so tests and callers
-        # can tune behaviour without mutating the cached application config.
+        # Runtime tuning options (supplied by caller, fall back to config defaults)
         self._request_delay_override: float | None = None
         self._circuit_breaker_5xx_limit_override: int | None = None
         self._circuit_breaker_cooldown_override: float | None = None
+        self._runtime = runtime or RuntimeOptions()
+        # Map runtime fields to the connector's internal override attributes so
+        # that existing code that reads ``self._request_delay_override`` etc. still works.
+        if self._runtime.request_delay is not None:
+            self._request_delay_override = self._runtime.request_delay
+        if self._runtime.circuit_breaker_5xx_limit is not None:
+            self._circuit_breaker_5xx_limit_override = self._runtime.circuit_breaker_5xx_limit
+        if self._runtime.circuit_breaker_cooldown_seconds is not None:
+            self._circuit_breaker_cooldown_override = self._runtime.circuit_breaker_cooldown_seconds
+        if self._runtime.max_pages is not None:
+            self._max_pages_override = self._runtime.max_pages
+        if self._runtime.max_window_days is not None:
+            self._max_window_days_override = self._runtime.max_window_days
         self._consecutive_5xx = 0
+        self._cooldown_pending = False
 
     def _request_delay_seconds(self) -> float:
         """Return the effective inter-request delay in seconds."""
@@ -150,22 +165,25 @@ class UsaSpendingConnector(BaseConnector):
         """Reset the consecutive-5xx counter after a successful page fetch."""
         self._consecutive_5xx = 0
 
-    def _post_page(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """POST one page, recovering from sustained upstream 5xx responses.
+    def _post_page_with_raw(self, payload: dict[str, Any]) -> tuple[dict[str, Any] | None, bytes, str | None]:
+        """POST one page and return parsed payload, raw bytes, and parse error.
 
         ``request_with_retry`` already retries transient 5xx up to its own
         bounded limit. When those retries are exhausted because the upstream is
         genuinely unhealthy, this method records the failure and, once the
         consecutive-failure threshold is reached, pauses for the configured
-        cooldown before retrying the same page. This converts a hard batch
-        failure (the cause of the observed 2025-2026 HTTP 503 runs) into a
-        throttled, bounded recovery attempt.
+        cooldown before retrying the same page.
+
+        Malformed JSON is not retried: the exact response bytes are returned
+        together with ``parse_error="malformed_json"`` so the caller can
+        quarantine them without losing source evidence.
 
         Args:
             payload: The USAspending search payload for the current page.
 
         Returns:
-            The parsed JSON response dict.
+            A tuple ``(parsed_payload, raw_bytes, parse_error)``. ``parsed_payload``
+            is ``None`` only when ``parse_error`` is set.
 
         Raises:
             ConnectorError: When the failure is not a retryable 5xx, or when the
@@ -202,8 +220,26 @@ class UsaSpendingConnector(BaseConnector):
                     time.sleep(delay)
                 continue
             self._reset_extraction_error_streak()
-            return decode_json_object(response, "USAspending")
+            raw_bytes = getattr(response, "content", None)
+            if not isinstance(raw_bytes, bytes):
+                raw_bytes = b""
+            try:
+                return decode_json_object(response, "USAspending"), raw_bytes, None
+            except ConnectorError:
+                logger.error("USAspending returned malformed JSON (bytes=%d)", len(raw_bytes))
+                return None, raw_bytes, "malformed_json"
         raise ConnectorError("USAspending page recovery attempts exhausted")
+
+    def _post_page(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST one page and return the parsed payload.
+
+        Raises:
+            ConnectorError: If the response cannot be recovered or parsed.
+        """
+        data, _raw_bytes, parse_error = self._post_page_with_raw(payload)
+        if parse_error is not None or data is None:
+            raise ConnectorError(f"USAspending returned {parse_error or 'an empty payload'}")
+        return data
 
     @property
     def _endpoint(self) -> str:
@@ -269,6 +305,171 @@ class UsaSpendingConnector(BaseConnector):
             timeout=TIMEOUT,
         )
         return decode_json_object(response, "USAspending")
+
+    def fetch_award_detail(self, award_generated_id: str) -> dict[str, Any]:
+        """Fetch one award detail record by generated_unique_award_id.
+
+        Uses the public ``/api/v2/awards/<id>/`` endpoint and normalizes the
+        nested response into the same flat record shape produced by
+        ``spending_by_award`` so Bronze ingestion can reuse the same parser.
+
+        Args:
+            award_generated_id: USAspending ``generated_unique_award_id``.
+
+        Returns:
+            A dict shaped like a ``spending_by_award`` result row.
+
+        Raises:
+            ConnectorError: If the request fails or the response is malformed.
+        """
+        award_id = str(award_generated_id).strip()
+        if not award_id:
+            raise ConnectorError("award_generated_id is required")
+        url = f"https://api.usaspending.gov/api/v2/awards/{award_id}/"
+        response = request_with_retry("GET", url, timeout=TIMEOUT)
+        data = decode_json_object(response, "USAspending award detail")
+        if not isinstance(data, dict):
+            raise ConnectorError("USAspending award detail response is not a JSON object")
+        return self._normalize_award_detail(data, fallback_generated_id=award_id)
+
+    def search_awards_by_ids(
+        self,
+        award_ids: list[str],
+        *,
+        page_size: int = 100,
+        window_start: str = "2007-10-01",
+        window_end: str | None = None,
+    ) -> dict[str, Any]:
+        """Search awards by a batch of raw ``Award ID`` values.
+
+        The ``spending_by_award`` endpoint accepts ``filters.award_ids`` (raw
+        Award IDs, not generated IDs) together with the required
+        ``award_type_codes`` and ``time_period`` filters. This is far cheaper
+        than one detail request per award.
+
+        Args:
+            award_ids: Raw USAspending ``Award ID`` values (max 100 per call).
+            page_size: Records per page (the API caps the useful value at 100).
+            window_start: Earliest last-modified date accepted by the API.
+            window_end: Latest last-modified date; defaults to today (UTC).
+
+        Returns:
+            The parsed search response payload with a ``results`` array.
+
+        Raises:
+            ConnectorError: If ``award_ids`` is empty or the request fails.
+        """
+        ids = [str(a).strip() for a in award_ids if str(a).strip()]
+        if not ids:
+            raise ConnectorError("award_ids must contain at least one non-empty value")
+        from procurex.core._util import utc_today
+
+        end = window_end or utc_today().isoformat()
+        payload = {
+            "filters": {
+                "award_type_codes": ["A", "B", "C", "D"],
+                "award_ids": ids,
+                "time_period": [
+                    {"start_date": window_start, "end_date": end, "date_type": "last_modified_date"}
+                ],
+            },
+            "fields": list(AWARD_FIELDS),
+            "page": 1,
+            "limit": max(1, min(int(page_size), 100)),
+            "sort": AWARD_SORT,
+            "order": "desc",
+        }
+        response = request_with_retry("POST", self._endpoint, json=payload, timeout=TIMEOUT)
+        return decode_json_object(response, "USAspending")
+
+    @staticmethod
+    def _mapping_section(value: Any) -> dict[str, Any]:
+        """Return ``value`` as a string-keyed dict, or an empty dict when it is not a mapping."""
+        if not isinstance(value, dict):
+            return {}
+        return {str(key): item for key, item in value.items()}
+
+    @staticmethod
+    def _normalize_award_detail(data: Mapping[str, Any], *, fallback_generated_id: str) -> dict[str, Any]:
+        """Map ``/api/v2/awards/<id>/`` detail payload to award-search row shape."""
+        recipient = UsaSpendingConnector._mapping_section(data.get("recipient"))
+        awarding = UsaSpendingConnector._mapping_section(data.get("awarding_agency"))
+        funding = UsaSpendingConnector._mapping_section(data.get("funding_agency"))
+        period = UsaSpendingConnector._mapping_section(data.get("period_of_performance"))
+        psc = UsaSpendingConnector._mapping_section(data.get("psc_hierarchy"))
+        naics = UsaSpendingConnector._mapping_section(data.get("naics_hierarchy"))
+
+        def _agency_name(block: Mapping[str, Any]) -> str | None:
+            top = block.get("toptier_agency")
+            if isinstance(top, dict):
+                name = top.get("name")
+                if name:
+                    return str(name)
+            name = block.get("office_agency_name")
+            return str(name) if name else None
+
+        def _sub_agency_name(block: Mapping[str, Any]) -> str | None:
+            sub = block.get("subtier_agency")
+            if isinstance(sub, dict):
+                name = sub.get("name")
+                if name:
+                    return str(name)
+            return None
+
+        def _code_desc(block: Mapping[str, Any], *path: str) -> dict[str, str] | None:
+            cur: Any = block
+            for key in path:
+                if not isinstance(cur, dict):
+                    return None
+                cur = cur.get(key)
+            if not isinstance(cur, dict):
+                return None
+            code = cur.get("code")
+            desc = cur.get("description")
+            if code is None and desc is None:
+                return None
+            return {"code": "" if code is None else str(code), "description": "" if desc is None else str(desc)}
+
+        naics_obj = _code_desc(naics, "base_code")
+        if naics_obj is None:
+            # Some detail payloads omit hierarchy; fall back to latest_transaction_contract_data
+            lt = UsaSpendingConnector._mapping_section(data.get("latest_transaction_contract_data"))
+            code = lt.get("naics")
+            desc = lt.get("naics_description")
+            if code is not None or desc is not None:
+                naics_obj = {"code": "" if code is None else str(code), "description": "" if desc is None else str(desc)}
+
+        psc_obj = _code_desc(psc, "base_code")
+        if psc_obj is None:
+            lt = UsaSpendingConnector._mapping_section(data.get("latest_transaction_contract_data"))
+            code = lt.get("product_or_service_code")
+            desc = lt.get("product_or_service_description")
+            if code is not None or desc is not None:
+                psc_obj = {"code": "" if code is None else str(code), "description": "" if desc is None else str(desc)}
+
+        awarding_slug = None
+        top = awarding.get("toptier_agency")
+        if isinstance(top, dict) and top.get("slug"):
+            awarding_slug = str(top.get("slug"))
+
+        return {
+            "Award ID": data.get("piid") or data.get("fain") or data.get("uri") or data.get("generated_unique_award_id") or fallback_generated_id,
+            "Recipient Name": recipient.get("recipient_name"),
+            "Recipient UEI": recipient.get("recipient_uei"),
+            "Awarding Agency": _agency_name(awarding),
+            "Awarding Sub Agency": _sub_agency_name(awarding),
+            "Funding Agency": _agency_name(funding),
+            "NAICS": naics_obj,
+            "PSC": psc_obj,
+            "Award Amount": data.get("total_obligation") if data.get("total_obligation") is not None else data.get("base_and_all_options"),
+            "Start Date": period.get("start_date"),
+            "End Date": period.get("end_date"),
+            "Last Modified Date": period.get("last_modified_date"),
+            "generated_internal_id": data.get("generated_unique_award_id") or fallback_generated_id,
+            "internal_id": data.get("id"),
+            "agency_slug": awarding_slug,
+            "awarding_agency_id": awarding.get("id"),
+        }
 
     def persist_raw(
         self, response: Mapping[str, Any], metadata: Mapping[str, Any]
@@ -365,6 +566,7 @@ class UsaSpendingConnector(BaseConnector):
         page_size: int,
         checkpoint: Mapping[str, Any] | None = None,
         max_pages: int | None = None,
+        on_page: Callable[[RawPage, Mapping[str, Any]], None] | None = None,
     ) -> tuple[list[RawPage], dict[str, Any]]:
         """Extract data for the initial full date window.
 
@@ -375,8 +577,9 @@ class UsaSpendingConnector(BaseConnector):
                 ``time_period`` overrides, etc.).
             page_size: Records per API page.
             checkpoint: Optional checkpoint from a previous run.
-            max_pages: Hard limit on pages; ``None`` means use
-                ``DEFAULT_MAX_PAGES``.
+            max_pages: Hard limit on pages; ``None`` uses configured default.
+            on_page: Optional callback invoked after each fetched page with
+                interim checkpoint state for page-level persistence/resume.
 
         Returns:
             A ``tuple`` of ``(pages, final_checkpoint)``.
@@ -393,8 +596,8 @@ class UsaSpendingConnector(BaseConnector):
 
         effective_filters = dict(filters or {})
         effective_page_size = page_size if page_size is not None else self.default_page_size
-        effective_max_pages = max_pages if max_pages is not None else DEFAULT_MAX_PAGES
         config = get_config()
+        effective_max_pages = max_pages if max_pages is not None else config.get_usaspending_max_pages()
         max_window_days = int(getattr(self, "_max_window_days_override", None) or config.get_usaspending_max_window_days())
         ws = parse_iso_date(str(window_start))
         we = parse_iso_date(str(window_end))
@@ -413,7 +616,7 @@ class UsaSpendingConnector(BaseConnector):
             cp_ncode = checkpoint.get("ncode")
             cur_ncode = effective_filters.get("ncode") or effective_filters.get("naics_code")
             same_ncode = (cp_ncode in (None, "")) == (cur_ncode in (None, "")) or str(cp_ncode) == str(cur_ncode)
-            same_mode = str(checkpoint.get("mode", "initial")) in {"initial", "incremental"}
+            same_mode = str(checkpoint.get("mode", "initial")) == "initial"
             if same_window and same_ncode and same_mode:
                 try:
                     start_page = int(checkpoint.get("next_page", int(checkpoint.get("last_page", 0)) + 1))
@@ -450,7 +653,9 @@ class UsaSpendingConnector(BaseConnector):
             if request_delay > 0 and page_num > start_page:
                 time.sleep(request_delay)
 
-            data = self._post_page(payload)
+            data, raw_bytes, parse_error = self._post_page_with_raw(payload)
+            if data is None:
+                data = {}
 
             page_metadata = data.get("page_metadata", {})
             total_from_meta = page_metadata.get("total", 0)
@@ -458,17 +663,18 @@ class UsaSpendingConnector(BaseConnector):
             total_records_from_api = max(total_from_meta, total_from_root)
 
             results = data.get("results", data.get("data", []))
-            record_count = len(results) if isinstance(results, list) else 0
+            record_count = len(results) if isinstance(results, list) and parse_error is None else 0
 
-            all_pages.append(
-                RawPage(
-                    entity=self.entity_name,
-                    page_index=page_num,
-                    request_context={"payload": dict(payload)},
-                    payload=data,
-                    record_count=record_count,
-                )
+            page = RawPage(
+                entity=self.entity_name,
+                page_index=page_num,
+                request_context={"payload": dict(payload)},
+                payload=data,
+                record_count=record_count,
+                raw_bytes=raw_bytes or None,
+                parse_error=parse_error,
             )
+            all_pages.append(page)
             records_received += record_count
             last_page_seen = page_num
 
@@ -477,6 +683,24 @@ class UsaSpendingConnector(BaseConnector):
                 has_next = page_metadata.get("has_next")
             last_has_next = bool(has_next) if has_next is not None else None
 
+            if on_page is not None:
+                on_page(
+                    page,
+                    {
+                        "last_page": last_page_seen,
+                        "next_page": last_page_seen + 1,
+                        "records_seen": records_received,
+                        "window_start": window_start,
+                        "window_end": window_end,
+                        "stop_reason": stop_reason,
+                        "has_next": last_has_next,
+                        "status": "running",
+                    },
+                )
+
+            if parse_error:
+                stop_reason = parse_error
+                break
             if record_count <= 0:
                 stop_reason = "empty_page"
                 break
@@ -518,6 +742,7 @@ class UsaSpendingConnector(BaseConnector):
         page_size: int,
         checkpoint: Mapping[str, Any] | None = None,
         max_pages: int | None = None,
+        on_page: Callable[[RawPage, Mapping[str, Any]], None] | None = None,
     ) -> tuple[list[RawPage], dict[str, Any]]:
         """Extract data incrementally using a watermark date as the window start.
 
@@ -547,6 +772,7 @@ class UsaSpendingConnector(BaseConnector):
             page_size=page_size,
             checkpoint=checkpoint,
             max_pages=max_pages,
+            **({"on_page": on_page} if on_page is not None else {}),
         )
         checkpoint_state = {
             **checkpoint_state,

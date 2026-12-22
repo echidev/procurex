@@ -1,0 +1,24 @@
+name: procurex
+version: "0.1.0"
+config-version: 2
+
+profile: procurex
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+clean-targets: ["target", "dbt_packages", "logs"]
+
+vars:
+  catalog: "procurex"
+
+seeds:
+  procurex:
+    +schema: ops
+    match_reviews:
+      +column_types:
+        match_key: string
+        review_status: string
+        reviewed_at: timestamp
+        reviewer: string
+        review_notes: string

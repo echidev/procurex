@@ -27,16 +27,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _build_ingest_command() -> str:
     from procurex.config.loader import get_config
+    from procurex.core._util import parse_iso_date
 
     cfg = get_config()
-    parts = ["python3 -m procurex ingest sam"]
+    parts = ["uv run procurex ingest sam"]
     mode = cfg.get_ingest_mode()
     if mode:
         parts += ["--mode", mode]
-    window_start = cfg.get_ingest_window_start()
-    window_end = cfg.get_ingest_window_end()
+    window_start = cfg.get_sam_window_start()
+    window_end = cfg.get_sam_window_end()
     if window_start and window_end:
         parts += ["--window-start", window_start, "--window-end", window_end]
+        max_days = cfg.get_sam_max_window_days()
+        if (parse_iso_date(window_end) - parse_iso_date(window_start)).days >= max_days:
+            parts += ["--rolling", "--max-window-days", str(max_days)]
     ncode = cfg.get_sam_naics()
     if ncode is None:
         ncode = cfg.get_ingest_filters().get("ncode")
@@ -51,16 +55,20 @@ def _build_ingest_command() -> str:
 
 def _build_usaspending_ingest_command() -> str:
     from procurex.config.loader import get_config
+    from procurex.core._util import parse_iso_date
 
     cfg = get_config()
-    parts = ["python3 -m procurex ingest usaspending"]
+    parts = ["uv run procurex ingest usaspending"]
     mode = cfg.get_ingest_mode()
     if mode:
         parts += ["--mode", mode]
-    window_start = cfg.get_ingest_window_start()
-    window_end = cfg.get_ingest_window_end()
+    window_start = cfg.get_usaspending_window_start()
+    window_end = cfg.get_usaspending_window_end()
     if window_start and window_end:
         parts += ["--window-start", window_start, "--window-end", window_end]
+        max_days = cfg.get_usaspending_max_window_days()
+        if (parse_iso_date(window_end) - parse_iso_date(window_start)).days >= max_days:
+            parts += ["--rolling", "--max-window-days", str(max_days)]
     ncode = cfg.get_ingest_filters().get("ncode")
     if ncode:
         parts += ["--ncode", str(ncode)]

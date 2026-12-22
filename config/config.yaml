@@ -20,6 +20,12 @@ aws:
   default_region: us-east-1
   profile: default
 
+databricks:
+  host: ""
+  warehouse_id: ""
+  profile: ""
+  catalog: procurex
+
 sam:
   api_key_env: SAM_API_KEY
   page_size: 1000
@@ -29,6 +35,7 @@ sam:
   request_delay_seconds: 1.0
   max_retry_wait_seconds: 60
   max_window_days: 365
+  max_rate_limit_cooldown_seconds: 3600
   incremental_overlap_days: 1
   naics: "541512"
   user_agent: "PROCUREX/0.1.0 (portfolio project; contact via repo owner)"
@@ -57,7 +64,11 @@ usaspending:
 
 ingest:
   mode: initial
-  window_start: "2019-01-01"
+  window_start: "2025-10-01"
   window_end: "2026-12-31"
+  sam_window_start: "2026-01-01"
+  sam_window_end: "2026-12-31"
+  usaspending_window_start: "2025-10-01"
+  usaspending_window_end: "2026-12-31"
   filters:
     ncode: "541512"

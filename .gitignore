@@ -50,16 +50,23 @@ secrets.*
 *.sqlite
 *.db
 
-# Unwired config documents (see PROCUREX_CONFIG_STATUS header)
+# Unwired local config documents
 config/arch.yaml
 config/cost.yaml
 config/data_profile.yaml
 config/prd.yaml
 config/source_research.yaml
 
-# Design documents
-docs/
+# Archived planning docs (keep local, not published)
+docs/_archive/
 
 # CodeGraph local index
 .codegraph/
 .codegraph-wsl/
+
+# dbt local artifacts
+dbt/profiles.yml
+dbt/.user.yml
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/

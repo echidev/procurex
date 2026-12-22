@@ -51,16 +51,33 @@ def load_budget(source: str, entity: str, date_utc: str) -> dict[str, Any] | Non
 
     Returns None when ledger does not exist.
     """
+    state, _etag = load_budget_with_etag(source, entity, date_utc)
+    return state
+
+
+def load_budget_with_etag(source: str, entity: str, date_utc: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Load daily request budget ledger and ETag when available."""
     key = _budget_key(source, entity, date_utc)
+    if hasattr(s3, "download_json_with_etag"):
+        return s3.download_json_with_etag(key)
     if not s3.object_exists(key):
-        return None
-    return s3.download_json(key)
+        return None, None
+    return s3.download_json(key), None
 
 
 def save_budget(source: str, entity: str, date_utc: str, state: dict[str, Any]) -> str:
     """Persist daily request budget ledger to S3."""
     key = _budget_key(source, entity, date_utc)
     return s3.upload_json(key, state)
+
+
+def save_budget_conditional(source: str, entity: str, date_utc: str, state: dict[str, Any], *, etag: str | None) -> bool:
+    """Persist budget state with best-effort conditional write."""
+    key = _budget_key(source, entity, date_utc)
+    if hasattr(s3, "upload_json_if_match"):
+        return bool(s3.upload_json_if_match(key, state, if_match=etag))
+    s3.upload_json(key, state)
+    return True
 
 
 def initialize_budget(
@@ -108,20 +125,27 @@ def mark_rate_limited(
     run_id: str,
     cooldown_until: datetime | None = None,
     status: int = 429,
+    max_cooldown_seconds: int = 3600,
 ) -> dict[str, Any]:
     """Mark upstream rate limit cooldown in daily ledger."""
     state = load_budget(source, entity, date_utc)
     if state is None:
         state = initialize_budget(source=source, entity=entity, date_utc=date_utc, budget=budget, run_id=run_id)
     state["budget"] = int(budget)
+    now = _now()
+    cap = now + timedelta(seconds=max(60, int(max_cooldown_seconds)))
     if cooldown_until is None:
-        cooldown_until = _next_utc_midnight()
-    state["cooldown_until"] = cooldown_until.astimezone(UTC).isoformat() if isinstance(cooldown_until, datetime) else str(cooldown_until)
+        cooldown_until = min(_next_utc_midnight(), cap)
+    else:
+        if cooldown_until.tzinfo is None:
+            cooldown_until = cooldown_until.replace(tzinfo=UTC)
+        cooldown_until = min(cooldown_until.astimezone(UTC), cap)
+    state["cooldown_until"] = cooldown_until.isoformat()
     state["last_status"] = int(status)
-    state["last_rate_limited_at"] = _now().isoformat()
+    state["last_rate_limited_at"] = now.isoformat()
     state["last_run_id"] = run_id
-    state["remaining"] = 0
-    state["updated_at"] = _now().isoformat()
+    state["remaining"] = min(int(state.get("remaining", 0)), max(0, int(budget) - int(state.get("attempted", 0))))
+    state["updated_at"] = now.isoformat()
     save_budget(source, entity, date_utc, state)
     return state
 
@@ -146,36 +170,39 @@ def reserve_attempt(
         RateLimitCooldownError: If upstream rate-limit cooldown is active.
         BudgetExhaustedError: If daily budget is exhausted.
     """
-    state = load_budget(source, entity, date_utc)
-    if state is None:
-        state = initialize_budget(source=source, entity=entity, date_utc=date_utc, budget=budget, run_id=run_id)
+    for _ in range(3):
+        state, etag = load_budget_with_etag(source, entity, date_utc)
+        if state is None:
+            state = initialize_budget(source=source, entity=entity, date_utc=date_utc, budget=budget, run_id=run_id)
 
-    # Clear expired cooldown.
-    cooldown_until = _parse_dt(state.get("cooldown_until"))
-    if cooldown_until is not None and cooldown_until <= _now():
-        state["cooldown_until"] = None
-        cooldown_until = None
-    if cooldown_until is not None:
-        raise RateLimitCooldownError(
-            f"Upstream rate limit cooldown active until {cooldown_until.isoformat()} for {source}/{entity} on {date_utc}",
-            cooldown_until=cooldown_until,
-        )
+        cooldown_until = _parse_dt(state.get("cooldown_until"))
+        if cooldown_until is not None and cooldown_until <= _now():
+            state["cooldown_until"] = None
+            cooldown_until = None
+        if cooldown_until is not None:
+            raise RateLimitCooldownError(
+                f"Upstream rate limit cooldown active until {cooldown_until.isoformat()} for {source}/{entity} on {date_utc}",
+                cooldown_until=cooldown_until,
+            )
 
-    # If operator changes budget, keep attempted but refresh total/remaining.
-    state["budget"] = int(budget)
-    attempted = int(state.get("attempted", 0))
-    remaining = int(budget) - attempted
-    if remaining <= 0:
-        state["remaining"] = 0
+        state["budget"] = int(budget)
+        attempted = int(state.get("attempted", 0))
+        remaining = int(budget) - attempted
+        if remaining <= 0:
+            state["remaining"] = 0
+            state["updated_at"] = _now().isoformat()
+            save_budget_conditional(source, entity, date_utc, state, etag=etag)
+            raise BudgetExhaustedError(f"Daily request budget exhausted for {source}/{entity} on {date_utc}")
+
+        state["attempted"] = attempted + 1
+        state["remaining"] = int(budget) - state["attempted"]
+        state["last_run_id"] = run_id
         state["updated_at"] = _now().isoformat()
+        if state.get("cooldown_until") in (None, ""):
+            state["cooldown_until"] = None
+        if save_budget_conditional(source, entity, date_utc, state, etag=etag):
+            return state
+    if state is not None:
         save_budget(source, entity, date_utc, state)
-        raise BudgetExhaustedError(f"Daily request budget exhausted for {source}/{entity} on {date_utc}")
-
-    state["attempted"] = attempted + 1
-    state["remaining"] = int(budget) - state["attempted"]
-    state["last_run_id"] = run_id
-    state["updated_at"] = _now().isoformat()
-    if state.get("cooldown_until") in (None, ""):
-        state["cooldown_until"] = None
-    save_budget(source, entity, date_utc, state)
-    return state
+        return state
+    raise RuntimeError(f"Failed to reserve request budget for {source}/{entity} on {date_utc}")

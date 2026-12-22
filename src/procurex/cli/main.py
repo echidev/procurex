@@ -46,9 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     usaspending.add_argument("--no-ncode", action="store_true", help="Do not apply NAICS filter")
     usaspending.add_argument("--page-size", type=int, default=None)
     usaspending.add_argument("--max-pages", type=int, default=None)
-    usaspending.add_argument("--max-requests", type=int, default=None, help="Accepted for CLI parity; USAspending currently has no quota ledger")
-    usaspending.add_argument("--daily-budget", type=int, default=None, help="Accepted for CLI parity; USAspending currently has no quota ledger")
-    usaspending.add_argument("--request-delay", type=float, default=None, help="Accepted for CLI parity; USAspending currently has no request delay")
+    usaspending.add_argument("--max-requests", type=int, default=None, help="Reserved; USAspending has no quota ledger (use --max-pages)")
+    usaspending.add_argument("--daily-budget", type=int, default=None, help="Reserved; USAspending has no quota ledger (use --max-pages)")
+    usaspending.add_argument("--request-delay", type=float, default=None, help="Seconds to wait between consecutive USAspending page requests.")
     usaspending.add_argument("--run-id", default=None)
     usaspending.add_argument("--resume", action="store_true")
     usaspending.add_argument("--force", action="store_true")
@@ -66,6 +66,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Resume a previously submitted bulk job (use with --bulk-job-id).")
     usaspending.add_argument("--bulk-job-id", type=str, default=None,
                         help="Job ID to resume (requires --bulk-resume).")
+    usaspending.add_argument("--backfill-missing-awards", action="store_true",
+                        help="Backfill award observations missing from bronze by fetching award detail per generated_internal_id.")
+    usaspending.add_argument("--award-ids-file", default=None,
+                        help="Path to file with missing award IDs (CSV/JSONL/text).")
+    usaspending.add_argument("--award-id-batch-size", type=int, default=50,
+                        help="Awards per output JSON page during backfill.")
+    usaspending.add_argument("--award-id-limit", type=int, default=None,
+                        help="Max missing award IDs to process.")
+    usaspending.add_argument("--catalog", default=None, help="Unity Catalog name for Databricks award backfill.")
+    usaspending.add_argument("--databricks-host", default=None, help="Databricks workspace HTTPS host for award backfill.")
+    usaspending.add_argument("--databricks-warehouse-id", default=None, help="Databricks SQL warehouse id for award backfill.")
+    usaspending.add_argument("--databricks-profile", default=None, help="Databricks CLI profile used to obtain a token.")
 
     return parser
 

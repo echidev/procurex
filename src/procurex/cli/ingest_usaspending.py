@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 import time
 from typing import Any, cast
@@ -10,6 +11,7 @@ from typing import Any, cast
 import requests
 
 from procurex.config.loader import get_config
+from procurex.connectors.base import RuntimeOptions
 from procurex.connectors.usaspending import UsaSpendingConnector
 from procurex.pipelines.ingest import (
     ExtractionMode,
@@ -39,9 +41,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-ncode", action="store_true", help="Do not apply NAICS filter")
     parser.add_argument("--page-size", type=int, default=None)
     parser.add_argument("--max-pages", type=int, default=None)
-    parser.add_argument("--max-requests", type=int, default=None, help="Accepted for CLI parity; USAspending currently has no quota ledger")
-    parser.add_argument("--daily-budget", type=int, default=None, help="Accepted for CLI parity; USAspending currently has no quota ledger")
-    parser.add_argument("--request-delay", type=float, default=None, help="Accepted for CLI parity; USAspending currently has no request delay")
+    parser.add_argument("--max-requests", type=int, default=None, help="Reserved; USAspending has no quota ledger (use --max-pages)")
+    parser.add_argument("--daily-budget", type=int, default=None, help="Reserved; USAspending has no quota ledger (use --max-pages)")
+    parser.add_argument("--request-delay", type=float, default=None, help="Seconds to wait between consecutive USAspending page requests.")
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--force", action="store_true")
@@ -59,15 +61,321 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Resume a previously submitted bulk job (use with --bulk-job-id).")
     parser.add_argument("--bulk-job-id", type=str, default=None,
                         help="Job ID to resume (requires --bulk-resume).")
+    parser.add_argument("--backfill-missing-awards", action="store_true",
+                        help="Backfill award observations missing from bronze by fetching award detail per generated_internal_id.")
+    parser.add_argument("--award-ids-file", default=None,
+                        help="Path to file with missing award IDs (CSV/JSONL/text; columns award_id,generated_internal_id or one ID per line).")
+    parser.add_argument("--award-id-batch-size", type=int, default=50,
+                        help="Awards per output JSON page during backfill.")
+    parser.add_argument("--award-id-limit", type=int, default=None,
+                        help="Max missing award IDs to process (for staged runs).")
+    parser.add_argument("--catalog", default=None, help="Unity Catalog name for Databricks award backfill.")
+    parser.add_argument("--databricks-host", default=None, help="Databricks workspace HTTPS host for award backfill.")
+    parser.add_argument("--databricks-warehouse-id", default=None, help="Databricks SQL warehouse id for award backfill.")
+    parser.add_argument("--databricks-profile", default=None, help="Databricks CLI profile used to obtain a token.")
     return parser
+
+
+def _read_award_ids_file(path: str) -> list[dict[str, str]]:
+    """Read missing award IDs from CSV/JSONL/text file.
+
+    Accepted formats:
+    - CSV with columns ``award_id`` and/or ``generated_internal_id``
+    - JSONL objects with same keys
+    - plain text, one generated_internal_id or award_id per line
+    """
+    import csv
+    from pathlib import Path
+
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    # JSONL
+    if lines[0].lstrip().startswith("{"):
+        out: list[dict[str, str]] = []
+        for ln in lines:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                gid = str(obj.get("generated_internal_id") or obj.get("award_id") or "").strip()
+                aid = str(obj.get("award_id") or "").strip()
+                if gid or aid:
+                    out.append({"award_id": aid, "generated_internal_id": gid or aid})
+        return out
+    # CSV (header) or plain text
+    if "," in lines[0] or "generated_internal_id" in lines[0].lower() or "award_id" in lines[0].lower():
+        rows = list(csv.DictReader(lines))
+        out = []
+        for row in rows:
+            gid = str(row.get("generated_internal_id") or row.get("award_id") or "").strip()
+            aid = str(row.get("award_id") or "").strip()
+            if gid or aid:
+                out.append({"award_id": aid, "generated_internal_id": gid or aid})
+        if out:
+            return out
+    # plain text
+    return [{"award_id": ln.strip(), "generated_internal_id": ln.strip()} for ln in lines]
+
+
+def _query_missing_award_ids_from_databricks(
+    *,
+    catalog: str,
+    limit: int | None = None,
+    host: str | None = None,
+    warehouse_id: str | None = None,
+    profile: str | None = None,
+) -> list[dict[str, str]]:
+    """Query missing award IDs from Databricks SQL using local CLI auth.
+
+    Workspace details are supplied by the caller (CLI flags or configuration);
+    nothing workspace-specific is embedded in source. Uses
+    ``databricks auth token`` output from the selected local profile. No secret
+    values are logged or returned.
+    """
+    import subprocess
+
+    if not host or not warehouse_id:
+        raise ValueError(
+            "Databricks host and warehouse id are required for award backfill "
+            "(set --databricks-host/--databricks-warehouse-id or config databricks.host/warehouse_id)"
+        )
+    if not host.startswith("https://"):
+        raise ValueError("Databricks host must be an https:// URL")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", catalog):
+        raise ValueError("catalog must be a simple Unity Catalog identifier")
+    auth_cmd = ["databricks", "auth", "token"]
+    if profile:
+        auth_cmd.extend(["--profile", profile])
+    auth_cmd.extend(["-o", "json"])
+    token_json = subprocess.check_output(auth_cmd, text=True)
+    token = json.loads(token_json).get("access_token")
+    if not token:
+        raise ValueError("Databricks auth token unavailable")
+    lim = f" LIMIT {int(limit)}" if limit else ""
+    sql = (
+        "SELECT DISTINCT tx.award_id, tx.generated_internal_id "
+        f"FROM {catalog}.bronze.usaspending_transaction_observation tx "
+        f"LEFT ANTI JOIN {catalog}.bronze.usaspending_award_observation ao ON tx.award_id = ao.award_id "
+        "WHERE tx.award_id IS NOT NULL AND trim(tx.award_id) <> '' "
+        "ORDER BY tx.award_id" + lim
+    )
+    url = f"{host}/api/2.0/sql/statements"
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    r = requests.post(url, headers=headers, json={"warehouse_id": warehouse_id, "statement": sql, "wait_timeout": "50s"}, timeout=60)
+    r.raise_for_status()
+    b = r.json()
+    sid = b.get("statement_id")
+    state = (b.get("status") or {}).get("state")
+    deadline = time.time() + 300
+    while state in ("PENDING", "RUNNING") and time.time() < deadline:
+        time.sleep(5)
+        rr = requests.get(f"{url}/{sid}", headers=headers, timeout=60)
+        rr.raise_for_status()
+        b = rr.json()
+        state = (b.get("status") or {}).get("state")
+    if state != "SUCCEEDED":
+        raise ValueError(f"Databricks SQL state={state}")
+    out: list[dict[str, str]] = []
+    def _append_rows(body: dict[str, Any]) -> str | None:
+        rows = ((body.get("result") or {}).get("data_array")) or []
+        for row in rows:
+            if not isinstance(row, list) or not row:
+                continue
+            aid = str(row[0]).strip() if row[0] is not None else ""
+            gid = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
+            if aid or gid:
+                out.append({"award_id": aid, "generated_internal_id": gid or aid})
+        return ((body.get("result") or {}).get("next_chunk_internal_link"))
+    next_link = _append_rows(b)
+    while next_link:
+        rr = requests.get(f"{host}{next_link}", headers=headers, timeout=60)
+        rr.raise_for_status()
+        b = rr.json()
+        next_link = _append_rows(b)
+    return out
+
+
+def _backfill_missing_awards(args: argparse.Namespace, *, cfg) -> dict[str, Any]:
+    """Fetch award detail pages for missing award IDs and write raw JSON pages."""
+    import uuid
+    from datetime import UTC, datetime
+
+    from procurex.storage import manifests as manifest_store
+    from procurex.storage import s3 as s3_helper
+
+    entity = "awards"
+    source = "usaspending"
+    award_ids_file = args.award_ids_file
+    limit = args.award_id_limit
+    batch_size = max(1, int(args.award_id_batch_size or 50))
+    run_id = args.run_id or f"award-gap-backfill-{uuid.uuid4().hex[:12]}"
+    ingest_date = datetime.now(UTC).date().isoformat()
+
+    if award_ids_file:
+        missing = _read_award_ids_file(award_ids_file)
+    else:
+        missing = _query_missing_award_ids_from_databricks(
+            catalog=getattr(args, "catalog", None) or cfg.get_databricks_catalog(),
+            limit=limit,
+            host=getattr(args, "databricks_host", None) or cfg.get_databricks_host(),
+            warehouse_id=getattr(args, "databricks_warehouse_id", None) or cfg.get_databricks_warehouse_id(),
+            profile=getattr(args, "databricks_profile", None) or cfg.get_databricks_profile(),
+        )
+    if limit is not None:
+        missing = missing[: int(limit)]
+
+    if args.dry_run:
+        sample = [m.get("generated_internal_id") or m.get("award_id") for m in missing[:5]]
+        return {
+            "status": "dry_run",
+            "source": source,
+            "entity": entity,
+            "mode": "backfill_missing_awards",
+            "run_id": run_id,
+            "ingest_date": ingest_date,
+            "missing_count": len(missing),
+            "batch_size": batch_size,
+            "planned_pages": (len(missing) + batch_size - 1) // batch_size if missing else 0,
+            "sample_ids": sample,
+        }
+
+    connector = UsaSpendingConnector(
+        entity=entity,
+        runtime=RuntimeOptions(request_delay=cfg.get_usaspending_request_delay_seconds()),
+    )
+    pages_written = 0
+    records_ok = 0
+    records_failed = 0
+    object_uris: list[str] = []
+    errors: list[dict[str, str]] = []
+    page_entries: list[dict[str, Any]] = []
+
+    def flush_rows(page_index: int, rows: list[dict[str, Any]], endpoint: str) -> None:
+        nonlocal pages_written, object_uris
+        if not rows:
+            return
+        payload = {
+            "results": rows,
+            "page_metadata": {"page": page_index, "hasNext": False, "count": len(rows)},
+            "source_endpoint": endpoint,
+        }
+        body = s3_helper.dumps_json(payload)
+        sha256 = s3_helper.sha256_bytes(body)
+        key = f"raw/source={source}/entity={entity}/ingest_date={ingest_date}/run_id={run_id}/page={page_index}.json"
+        uri = s3_helper.upload_json(key, payload)
+        object_uris.append(uri)
+        pages_written += 1
+        page_entries.append({
+            "page": page_index,
+            "object_uri": uri,
+            "object_key": key,
+            "sha256": sha256,
+            "byte_size": len(body),
+            "record_count": len(rows),
+            "request_context": {"mode": "backfill_missing_awards", "endpoint": endpoint},
+            "uploaded_at": datetime.now(UTC).isoformat(),
+        })
+
+    # Prefer batched spending_by_award search (100 IDs/request). Fallback to per-award detail.
+    request_delay = float(args.request_delay if args.request_delay is not None else (cfg.get_usaspending_request_delay_seconds() or 0))
+    batch_size = max(1, min(int(batch_size), 100))
+    page_index = 1
+    for start in range(0, len(missing), batch_size):
+        chunk = missing[start:start + batch_size]
+        raw_ids = [str(item.get("award_id") or "").strip() for item in chunk]
+        raw_ids = [r for r in raw_ids if r]
+        fetched: list[dict[str, Any]] = []
+        try:
+            resp = connector.search_awards_by_ids(raw_ids, page_size=batch_size)
+            results = resp.get("results")
+            fetched = [row for row in results if isinstance(row, dict)] if isinstance(results, list) else []
+        except Exception as exc:
+            errors.append({"id": ",".join(raw_ids[:3]), "error": f"batch_search_failed:{str(exc)[:250]}"})
+            fetched = []
+
+        # Index by generated_internal_id and by Award ID for matching
+        by_gid: dict[str, dict[str, Any]] = {}
+        by_aid: dict[str, dict[str, Any]] = {}
+        for row in fetched:
+            if not isinstance(row, dict):
+                continue
+            gid = str(row.get("generated_internal_id") or "").strip()
+            aid = str(row.get("Award ID") or row.get("award_id") or "").strip()
+            if gid:
+                by_gid[gid] = row
+            if aid:
+                by_aid[aid] = row
+
+        rows_out: list[dict[str, Any]] = []
+        missing_in_batch: list[dict[str, str]] = []
+        for item in chunk:
+            gid = str(item.get("generated_internal_id") or "").strip()
+            aid = str(item.get("award_id") or "").strip()
+            matched_row: dict[str, Any] | None = by_gid.get(gid) or by_aid.get(aid)
+            if matched_row is not None:
+                rows_out.append(matched_row)
+                records_ok += 1
+            else:
+                missing_in_batch.append({"award_id": aid, "generated_internal_id": gid})
+
+        # Fallback: detail endpoint per missing ID in this batch
+        for item in missing_in_batch:
+            gid = str(item.get("generated_internal_id") or item.get("award_id") or "").strip()
+            if not gid:
+                continue
+            try:
+                row = connector.fetch_award_detail(gid)
+                rows_out.append(row)
+                records_ok += 1
+            except Exception as exc:
+                records_failed += 1
+                errors.append({"id": gid, "error": str(exc)[:300]})
+            if request_delay > 0:
+                time.sleep(request_delay)
+
+        if rows_out:
+            flush_rows(page_index, rows_out, "award_search_backfill")
+            page_index += 1
+        if request_delay > 0 and (start + batch_size) < len(missing):
+            time.sleep(request_delay)
+
+    manifest = {
+        "run_id": run_id,
+        "source": source,
+        "entity": entity,
+        "mode": "backfill_missing_awards",
+        "status": "completed" if records_failed == 0 else "completed_with_errors",
+        "ingest_date": ingest_date,
+        "records_requested": len(missing),
+        "records_ok": records_ok,
+        "records_failed": records_failed,
+        "pages_written": pages_written,
+        "object_uris": object_uris,
+        "pages": page_entries,
+        "pages_requested": len(page_entries),
+        "pages_succeeded": len(page_entries),
+        "records_received": records_ok + records_failed,
+        "objects_written": pages_written,
+        "errors": errors[:50],
+    }
+    try:
+        manifest_store.write_manifest(source, entity, ingest_date, run_id, manifest)
+    except Exception:
+        logger.exception("manifest write failed for backfill run_id=%s", run_id)
+        manifest["manifest_write_error"] = "manifest_write_failed"
+        raise
+    return manifest
 
 
 def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     cfg = get_config()
+    if getattr(args, "backfill_missing_awards", False):
+        return _backfill_missing_awards(args, cfg=cfg)
     mode = cast(ExtractionMode, args.mode or cfg.get_ingest_mode())
     entity = args.entity
-    window_start = args.window_start or cfg.get_ingest_window_start()
-    window_end = args.window_end or cfg.get_ingest_window_end()
+    window_start = args.window_start or cfg.get_usaspending_window_start()
+    window_end = args.window_end or cfg.get_usaspending_window_end()
     watermark = args.watermark
 
     if mode == "incremental" and not watermark and args.resume:
@@ -98,7 +406,12 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
     page_size = args.page_size or cfg.get_usaspending_page_size()
     max_pages = args.max_pages or cfg.get_usaspending_max_pages()
     max_window_days = int(args.max_window_days) if args.max_window_days is not None else cfg.get_usaspending_max_window_days()
-    request_delay = cfg.get_usaspending_request_delay_seconds()
+    if args.max_requests is not None or args.daily_budget is not None:
+        raise ValueError(
+            "USAspending request quota flags are not supported; "
+            "use a bounded --max-pages window or the SAM budget controls instead."
+        )
+    request_delay = args.request_delay if args.request_delay is not None else cfg.get_usaspending_request_delay_seconds()
     force = bool(args.force)
     write_manifest = not bool(args.no_manifest)
     rolling = bool(getattr(args, "rolling", False))
@@ -128,6 +441,12 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("window_start and window_end are required for initial mode")
         if mode == "incremental" and not watermark and not args.resume:
             raise ValueError("watermark is required for incremental mode")
+        if mode == "initial" and window_start and window_end:
+            batches = split_window_into_batches(str(window_start), str(window_end), max_window_days=max_window_days)
+            if len(batches) > 1 and not rolling:
+                raise ValueError(
+                    f"USAspending window exceeds {max_window_days} days ({len(batches)} batches). Re-run with --rolling."
+                )
 
         connector = UsaSpendingConnector(entity=entity)
         canonical_request = _build_canonical_request(
@@ -168,12 +487,16 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "write_manifest": write_manifest,
         }
 
-    connector = UsaSpendingConnector(entity=entity)
-    connector._max_pages_override = max_pages  # type: ignore[attr-defined]
-    connector._max_window_days_override = max_window_days  # type: ignore[attr-defined]
-    connector._request_delay_override = request_delay  # type: ignore[attr-defined]
-    connector._circuit_breaker_5xx_limit_override = cfg.get_usaspending_circuit_breaker_5xx_limit()  # type: ignore[attr-defined]
-    connector._circuit_breaker_cooldown_override = cfg.get_usaspending_circuit_breaker_cooldown_seconds()  # type: ignore[attr-defined]
+    connector = UsaSpendingConnector(
+        entity=entity,
+        runtime=RuntimeOptions(
+            request_delay=request_delay,
+            max_pages=max_pages,
+            max_window_days=max_window_days,
+            circuit_breaker_5xx_limit=cfg.get_usaspending_circuit_breaker_5xx_limit(),
+            circuit_breaker_cooldown_seconds=cfg.get_usaspending_circuit_breaker_cooldown_seconds(),
+        ),
+    )
 
     if args.bulk_mode:
         # Bulk download path (no API pagination; submits job, polls, downloads zip to S3)
@@ -236,8 +559,6 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     if rolling:
-        if bool(args.resume):
-            raise ValueError("--resume is not supported with --rolling; rerun rolling to skip completed batches")
         if not window_start or not window_end:
             raise ValueError("window_start and window_end are required for rolling initial extraction")
         return run_extract_rolling(
@@ -251,6 +572,7 @@ def run_from_args(args: argparse.Namespace) -> dict[str, Any]:
             force=force,
             write_manifest=write_manifest,
             run_id_prefix=args.run_id,
+            resume=bool(args.resume),
         )
 
     return run_extract(

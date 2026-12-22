@@ -85,6 +85,37 @@ class AppConfig:
         })
 
     @property
+    def databricks(self) -> dict[str, Any]:
+        section = self._config.get("databricks", {})
+        if not isinstance(section, dict):
+            raise ConfigError("config.yaml: databricks section must be a mapping")
+        return _merged_section(
+            section,
+            {
+                "host": "DATABRICKS_HOST",
+                "warehouse_id": "DATABRICKS_WAREHOUSE_ID",
+                "profile": "DATABRICKS_PROFILE",
+                "catalog": "DATABRICKS_CATALOG",
+            },
+        )
+
+    def get_databricks_host(self) -> str | None:
+        value = self.databricks.get("host")
+        return str(value).strip().rstrip("/") if value else None
+
+    def get_databricks_warehouse_id(self) -> str | None:
+        value = self.databricks.get("warehouse_id")
+        return str(value).strip() if value else None
+
+    def get_databricks_profile(self) -> str | None:
+        value = self.databricks.get("profile")
+        return str(value).strip() if value else None
+
+    def get_databricks_catalog(self) -> str:
+        value = self.databricks.get("catalog") or "procurex"
+        return str(value).strip()
+
+    @property
     def usaspending(self) -> dict[str, Any]:
         section = self._config.get("usaspending", {})
         if not isinstance(section, dict):
@@ -166,6 +197,12 @@ class AppConfig:
         value = float(self.sam.get("max_retry_wait_seconds", 60.0))
         if value <= 0:
             raise ConfigError("config.yaml: sam.max_retry_wait_seconds must be > 0")
+        return value
+
+    def get_sam_max_rate_limit_cooldown_seconds(self) -> int:
+        value = int(self.sam.get("max_rate_limit_cooldown_seconds", 3600))
+        if value < 60:
+            raise ConfigError("config.yaml: sam.max_rate_limit_cooldown_seconds must be >= 60")
         return value
 
     def get_sam_daily_request_budget(self) -> int:
@@ -266,6 +303,22 @@ class AppConfig:
 
     def get_ingest_window_end(self) -> str | None:
         value = self.ingest.get("window_end")
+        return None if value in (None, "") else str(value)
+
+    def get_sam_window_start(self) -> str | None:
+        value = self.ingest.get("sam_window_start", self.ingest.get("window_start"))
+        return None if value in (None, "") else str(value)
+
+    def get_sam_window_end(self) -> str | None:
+        value = self.ingest.get("sam_window_end", self.ingest.get("window_end"))
+        return None if value in (None, "") else str(value)
+
+    def get_usaspending_window_start(self) -> str | None:
+        value = self.ingest.get("usaspending_window_start", self.ingest.get("window_start"))
+        return None if value in (None, "") else str(value)
+
+    def get_usaspending_window_end(self) -> str | None:
+        value = self.ingest.get("usaspending_window_end", self.ingest.get("window_end"))
         return None if value in (None, "") else str(value)
 
     def get_ingest_filters(self) -> dict[str, Any]:
