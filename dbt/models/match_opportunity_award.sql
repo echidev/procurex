@@ -1,36 +1,31 @@
 {#
-model: match_opportunity_award
-description: Golden bridge table for opportunity-award relationships.
-depends: [silver.procurement_opportunity_award_match]
-materialized: table
+    Bridge: opportunity-to-award match (gold/bridge target). Grain one row per match_key.
+    Depends on silver.procurement_opportunity_award_match.
 #}
-with parsed as (
-    select
-        notice_id,
-        award_id,
-        match_status,
-        match_method,
-        match_score,
-        match_evidence,
-        matched_at,
-        review_status
-    from {{ ref('silver.procurement_opportunity_award_match') }}
-)
+{{ config(
+    materialized='table',
+    schema='gold',
+    on_schema_change='append_new_columns',
+    tags=['gold']
+) }}
+
 select
+    match_key,
     notice_id,
-    award_id,
+    sam_award_number,
+    normalized_sam_award_number,
+    usaspending_award_id,
+    normalized_award_id,
+    usaspending_generated_internal_id,
     match_status,
     match_method,
     match_score,
-    match_evidence,
-    matched_at,
-    review_status
-from parsed
-where notice_id is not null
-
--- model: match_opportunity_award
--- Depends on: silver procurement_opportunity_award_match
--- Materialization: table (full refresh)
--- Tests: not_null on notice_id, award_id; accepted values on match_status
--- Materialization: full refresh ensures clean bridge records.
-PY
+    usaspending_uei,
+    same_awarding_agency,
+    same_date,
+    agency_conflict,
+    date_conflict,
+    date_distance_days,
+    award_identity_variants,
+    uei_variants
+from {{ ref('procurement_opportunity_award_match') }}

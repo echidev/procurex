@@ -16,8 +16,9 @@ models:
       - name: naics_code
         tests:
           - accepted_range:
-              minimum: "0"
-              maximum: "99999"
+              arguments:
+                min_value: 0
+                max_value: 99999
 
   - name: stg_usaspending_transactions
     description: Parsed USAspending transaction observations
