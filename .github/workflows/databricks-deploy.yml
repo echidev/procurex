@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: databricks/setup-cli@v0.246.0
+      - uses: databricks/setup-cli@main
 
       - name: Validate auth (OIDC preferred)
         env:
