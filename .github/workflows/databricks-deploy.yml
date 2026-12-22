@@ -28,7 +28,7 @@ jobs:
           if [ -n "${DATABRICKS_CLIENT_ID}" ] && [ -n "${DATABRICKS_CLIENT_SECRET}" ]; then
             echo "Using service-principal/OIDC credentials"
             unset DATABRICKS_TOKEN
-            export DATABRICKS_AUTH_TYPE=oauth
+            export DATABRICKS_AUTH_TYPE=oauth-m2m
           else
             echo "NOTE: OIDC/service-principal not configured; PAT fallback in use"
           fi
@@ -44,7 +44,7 @@ jobs:
         run: |
           if [ -n "${DATABRICKS_CLIENT_ID}" ] && [ -n "${DATABRICKS_CLIENT_SECRET}" ]; then
             unset DATABRICKS_TOKEN
-            export DATABRICKS_AUTH_TYPE=oauth
+            export DATABRICKS_AUTH_TYPE=oauth-m2m
           fi
           databricks bundle validate --strict --target prod ${DATABRICKS_WAREHOUSE_ID:+--var warehouse_id=$DATABRICKS_WAREHOUSE_ID}
 
@@ -58,6 +58,6 @@ jobs:
         run: |
           if [ -n "${DATABRICKS_CLIENT_ID}" ] && [ -n "${DATABRICKS_CLIENT_SECRET}" ]; then
             unset DATABRICKS_TOKEN
-            export DATABRICKS_AUTH_TYPE=oauth
+            export DATABRICKS_AUTH_TYPE=oauth-m2m
           fi
           databricks bundle deploy --target prod ${DATABRICKS_WAREHOUSE_ID:+--var warehouse_id=$DATABRICKS_WAREHOUSE_ID}

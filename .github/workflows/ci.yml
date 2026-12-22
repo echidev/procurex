@@ -60,7 +60,7 @@ jobs:
         run: |
           if [ -n "${DATABRICKS_CLIENT_ID}" ] && [ -n "${DATABRICKS_CLIENT_SECRET}" ]; then
             unset DATABRICKS_TOKEN
-            export DATABRICKS_AUTH_TYPE=oauth
+            export DATABRICKS_AUTH_TYPE=oauth-m2m
           fi
           if [ -n "${DATABRICKS_HOST}" ] && { [ -n "${DATABRICKS_TOKEN}" ] || { [ -n "${DATABRICKS_CLIENT_ID}" ] && [ -n "${DATABRICKS_CLIENT_SECRET}" ]; }; }; then
             databricks bundle validate --strict --target dev ${DATABRICKS_WAREHOUSE_ID:+--var warehouse_id=$DATABRICKS_WAREHOUSE_ID}
